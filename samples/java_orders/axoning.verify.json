@@ -1,0 +1,9 @@
+{
+  "orig_cmd": ["__axoning_javac__", "Main"],
+  "cases": [
+    {
+      "name": "default_java_orders",
+      "args": []
+    }
+  ]
+}

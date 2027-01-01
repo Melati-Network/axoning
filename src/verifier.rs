@@ -86,6 +86,8 @@ pub fn load_or_detect_spec(orig_dir: &Path, spec_override: Option<&Path>) -> Res
         vec!["__axoning_go__".to_string()]
     } else if orig_dir.join("main.rs").is_file() {
         vec!["__axoning_rustc__".to_string(), "main.rs".to_string()]
+    } else if orig_dir.join("Main.java").is_file() {
+        vec!["__axoning_javac__".to_string(), "Main".to_string()]
     } else {
         return Err(format!(
             "no `axoning.verify.json` found in `{}` and could not auto-detect entrypoint",
@@ -146,28 +148,26 @@ fn parse_verify_spec(json: &str) -> Result<VerifySpec, String> {
     Ok(VerifySpec { orig_cmd, cases })
 }
 
-pub fn verify_parity(
-    orig_dir: &Path,
-    axon_dir: &Path,
-    spec: &VerifySpec,
-    release_max: bool,
-) -> Result<VerifyReport, String> {
-    let main_ax = axon_dir.join("main.ax");
-    if !main_ax.is_file() {
-        return Err(format!("missing converted entrypoint `{}`", main_ax.display()));
-    }
+pub(crate) struct PreparedOrig {
+    pub cmd: Vec<String>,
+    pub tmp_bin: Option<PathBuf>,
+    pub tmp_dir: Option<PathBuf>,
+}
 
-    let mut link_libs: Vec<PathBuf> = Vec::new();
-    let bridge_so = axon_dir.join("shims/libaxoning_bridge.so");
-    if bridge_so.is_file() {
-        link_libs.push(bridge_so.canonicalize().unwrap_or(bridge_so));
+impl Drop for PreparedOrig {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.tmp_bin {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref d) = self.tmp_dir {
+            let _ = fs::remove_dir_all(d);
+        }
     }
+}
 
-    // Pre-compile original C app if `orig_cmd` begins with `gcc` / `__axoning_gcc__`.
-    let mut tmp_orig_bin: Option<PathBuf> = None;
-    let resolved_orig_cmd: Vec<String> = if spec.orig_cmd.first().map(|s| s.as_str()) == Some("gcc")
-        || spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_gcc__")
-    {
+pub(crate) fn prepare_orig_cmd(orig_dir: &Path, spec: &VerifySpec) -> Result<PreparedOrig, String> {
+    let first = spec.orig_cmd.first().map(|s| s.as_str()).unwrap_or("");
+    if first == "gcc" || first == "__axoning_gcc__" {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let bin_path = std::env::temp_dir().join(format!(
             "axoning_orig_{}_{}",
@@ -183,9 +183,12 @@ pub fn verify_parity(
         if !st.success() {
             return Err("failed to compile original C project for parity verification".to_string());
         }
-        tmp_orig_bin = Some(bin_path.clone());
-        vec![bin_path.to_string_lossy().to_string()]
-    } else if spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_go__") {
+        Ok(PreparedOrig {
+            cmd: vec![bin_path.to_string_lossy().to_string()],
+            tmp_bin: Some(bin_path),
+            tmp_dir: None,
+        })
+    } else if first == "__axoning_go__" {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let bin_path = std::env::temp_dir().join(format!(
             "axoning_orig_go_{}_{}",
@@ -218,9 +221,12 @@ pub fn verify_parity(
         if !st.success() {
             return Err("failed to compile original Go project for parity verification".to_string());
         }
-        tmp_orig_bin = Some(bin_path.clone());
-        vec![bin_path.to_string_lossy().to_string()]
-    } else if spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_rustc__") {
+        Ok(PreparedOrig {
+            cmd: vec![bin_path.to_string_lossy().to_string()],
+            tmp_bin: Some(bin_path),
+            tmp_dir: None,
+        })
+    } else if first == "__axoning_rustc__" {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let bin_path = std::env::temp_dir().join(format!(
             "axoning_orig_rs_{}_{}",
@@ -237,11 +243,84 @@ pub fn verify_parity(
         if !st.success() {
             return Err("failed to compile original Rust project for parity verification".to_string());
         }
-        tmp_orig_bin = Some(bin_path.clone());
-        vec![bin_path.to_string_lossy().to_string()]
+        Ok(PreparedOrig {
+            cmd: vec![bin_path.to_string_lossy().to_string()],
+            tmp_bin: Some(bin_path),
+            tmp_dir: None,
+        })
+    } else if first == "__axoning_javac__" {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cls_dir = std::env::temp_dir().join(format!(
+            "axoning_orig_java_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&cls_dir)
+            .map_err(|e| format!("failed to create java classes dir: {e}"))?;
+        let mut java_files: Vec<String> = fs::read_dir(orig_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension().and_then(|x| x.to_str()) == Some("java"))
+                    .then(|| p.file_name().unwrap().to_string_lossy().to_string())
+            })
+            .collect();
+        java_files.sort();
+        if java_files.is_empty() {
+            let _ = fs::remove_dir_all(&cls_dir);
+            return Err("no `.java` source files found for `__axoning_javac__`".to_string());
+        }
+        let st = Command::new("javac")
+            .current_dir(orig_dir)
+            .arg("-d")
+            .arg(&cls_dir)
+            .args(&java_files)
+            .status()
+            .map_err(|e| format!("failed to invoke javac: {e}"))?;
+        if !st.success() {
+            let _ = fs::remove_dir_all(&cls_dir);
+            return Err("failed to compile original Java project for parity verification".to_string());
+        }
+        let main_cls = spec.orig_cmd.get(1).cloned().unwrap_or_else(|| "Main".to_string());
+        Ok(PreparedOrig {
+            cmd: vec![
+                "java".to_string(),
+                "-cp".to_string(),
+                cls_dir.to_string_lossy().to_string(),
+                main_cls,
+            ],
+            tmp_bin: None,
+            tmp_dir: Some(cls_dir),
+        })
     } else {
-        spec.orig_cmd.clone()
-    };
+        Ok(PreparedOrig {
+            cmd: spec.orig_cmd.clone(),
+            tmp_bin: None,
+            tmp_dir: None,
+        })
+    }
+}
+
+pub fn verify_parity(
+    orig_dir: &Path,
+    axon_dir: &Path,
+    spec: &VerifySpec,
+    release_max: bool,
+) -> Result<VerifyReport, String> {
+    let main_ax = axon_dir.join("main.ax");
+    if !main_ax.is_file() {
+        return Err(format!("missing converted entrypoint `{}`", main_ax.display()));
+    }
+
+    let mut link_libs: Vec<PathBuf> = Vec::new();
+    let bridge_so = axon_dir.join("shims/libaxoning_bridge.so");
+    if bridge_so.is_file() {
+        link_libs.push(bridge_so.canonicalize().unwrap_or(bridge_so));
+    }
+
+    let prepared_orig = prepare_orig_cmd(orig_dir, spec)?;
+    let resolved_orig_cmd = &prepared_orig.cmd;
 
     // Optionally pre-build AXON binary in `--release-max` mode.
     let tmp_axon_bin: Option<PathBuf> = if release_max {
@@ -355,9 +434,7 @@ pub fn verify_parity(
         });
     }
 
-    if let Some(p) = tmp_orig_bin {
-        let _ = fs::remove_file(p);
-    }
+    drop(prepared_orig);
     if let Some(p) = tmp_axon_bin {
         let _ = fs::remove_file(p);
     }

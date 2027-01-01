@@ -46,8 +46,11 @@ axoning migrate samples/c_metrics -o /tmp/migrated_c --release-max
 # Go multi-file app (go build vs AXON JIT + --release-max parity)
 axoning migrate samples/go_stats -o /tmp/migrated_go --release-max
 
-# Rust multi-file app (rustc vs AXON JIT + --release-max parity)
-axoning migrate samples/rs_cipher -o /tmp/migrated_rs --release-max
+# Java multi-file app (javac/java vs AXON JIT + --release-max parity)
+axoning migrate samples/java_orders -o /tmp/migrated_java --release-max
+
+# Head-to-head parity-gated benchmark (original vs AXON JIT vs --release-max)
+axoning bench samples/py_ledger /tmp/migrated_py --iters 5
 ```
 
 ---
@@ -70,8 +73,9 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 | --- | --- |
 | `axoning audit <path-or-git-url> [--format=human\|json]` | Scan repo, capabilities, deps, and FFI bridges |
 | `axoning plan <path-or-git-url> [--format=human\|json]` | Bottom-up topological wave plan + capability contracts |
-| `axoning convert <path-or-git-url> -o <out-dir> [--no-ffi]` | Multi-file AXON conversion + auto C FFI bridge + `axonc check` |
+| `axoning convert <path-or-git-url> -o <out-dir> [--no-ffi]` | Multi-file AXON conversion + auto C FFI bridge + `axon.toml` + `axonc check` |
 | `axoning verify <orig-dir> <axon-dir> [--spec <file>] [--release-max]` | Byte-for-byte behavioral parity check |
+| `axoning bench <orig-dir> <axon-dir> [--spec <file>] [--iters N]` | Parity-gated head-to-head benchmark (orig vs JIT vs `--release-max`) |
 | `axoning migrate <path-or-git-url> -o <out-dir> [--release-max]` | One-shot `audit` → `plan` → `convert` → `verify` |
 | `axoning prompt <path-or-git-url>` | Generate AI-agent migration brief |
 | `axoning version` | Print version & dependency status |
@@ -87,6 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 | [`samples/c_metrics/`](./samples/c_metrics/) | C | Header + multi-file C, `printf`, JIT & `--release-max` parity vs `gcc` |
 | [`samples/go_stats/`](./samples/go_stats/) | Go | Multi-file package, struct + method, slice loops, JIT & `--release-max` parity vs `go build` |
 | [`samples/rs_cipher/`](./samples/rs_cipher/) | Rust | Multi-file module (`mod`/`use`), struct + `impl`, JIT & `--release-max` parity vs `rustc -O` |
+| [`samples/java_orders/`](./samples/java_orders/) | Java | Multi-file classes (data class + static helper + `Main`), JIT & `--release-max` parity vs `javac`/`java` |
 
 ---
 

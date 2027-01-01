@@ -416,4 +416,98 @@ fn test_stage2_ffi_bridge_json_str_and_regex_find() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_stage3_migrate_and_verify_java_orders_jit_and_release_max() {
+    let src = sample("java_orders");
+    let out = std::env::temp_dir().join(format!("axoning_s3_java_orders_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/java_orders").expect("scan java_orders");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert java_orders");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let spec = load_or_detect_spec(&src, None).expect("spec java_orders");
+    let vr_jit = verify_parity(&src, &out, &spec, false).expect("verify java_orders jit");
+    assert_eq!(vr_jit.failed, 0, "jit parity failed: {vr_jit:?}");
+    assert_eq!(vr_jit.parity_percent, 100.0);
+
+    let vr_rm = verify_parity(&src, &out, &spec, true).expect("verify java_orders release-max");
+    assert_eq!(vr_rm.failed, 0, "release-max parity failed: {vr_rm:?}");
+    assert_eq!(vr_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage3_converted_repo_emits_runnable_axon_toml() {
+    let src = sample("py_ledger");
+    let out = std::env::temp_dir().join(format!("axoning_s3_toml_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/py_ledger").expect("scan py_ledger");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert py_ledger");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let toml_path = out.join("axon.toml");
+    assert!(toml_path.is_file(), "expected axon.toml in converted project");
+    let toml_text = std::fs::read_to_string(&toml_path).unwrap();
+    assert!(
+        toml_text.contains("shims/libaxoning_bridge.so"),
+        "expected bridge link in axon.toml: {toml_text}"
+    );
+
+    // Zero-flag `axonc check` and `axonc run` inside converted directory.
+    let chk = Command::new("axonc")
+        .arg("check")
+        .current_dir(&out)
+        .output()
+        .expect("axonc check via axon.toml");
+    assert!(
+        chk.status.success(),
+        "axonc check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let run = Command::new("axonc")
+        .arg("run")
+        .current_dir(&out)
+        .output()
+        .expect("axonc run via axon.toml");
+    assert!(
+        run.status.success(),
+        "axonc run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!run.stdout.is_empty(), "expected non-empty stdout from py_ledger");
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage3_head_to_head_bench_parity_and_timings() {
+    let src = sample("py_ledger");
+    let out = std::env::temp_dir().join(format!("axoning_s3_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/py_ledger").expect("scan py_ledger");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert py_ledger");
+    assert!(cr.check_ok);
+
+    let spec = load_or_detect_spec(&src, None).expect("spec py_ledger");
+    let br = axoning::bench::run_bench(&src, &out, &spec, 2).expect("run_bench");
+    assert!(br.mode_parity_ok);
+    assert!(br.orig_avg_ms > 0.0 && br.orig_avg_ms.is_finite());
+    assert!(br.jit_avg_ms > 0.0 && br.jit_avg_ms.is_finite());
+    assert!(br.native_avg_ms > 0.0 && br.native_avg_ms.is_finite());
+
+    let j = axoning::bench::format_bench_json(&br);
+    assert!(j.contains("\"parity_ok\": true") && j.contains("\"speedup_native_vs_orig\""));
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+
 

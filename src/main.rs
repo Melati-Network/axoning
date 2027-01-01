@@ -1,6 +1,7 @@
 //! `axoning` CLI v1.0.0 — Convert entire repositories/apps to AXON with 100% parity verification.
 
 use axoning::agent_prompt::build_agent_prompt;
+use axoning::bench::{format_bench_human, format_bench_json, run_bench};
 use axoning::converter::convert_repo;
 use axoning::planner::{build_plan, format_plan_human, format_plan_json};
 use axoning::scanner::{format_audit_human, format_audit_json, resolve_source, scan_repo};
@@ -26,10 +27,13 @@ COMMANDS:
         Compute a bottom-up topological migration plan with capability propagation.
 
     convert <path-or-git-url> -o <out-dir> [--no-ffi] [--format=human|json]
-        Convert a multi-file repo to AXON v1.0 (+ auto C FFI bridge + axonc check).
+        Convert a multi-file repo to AXON v1.0 (+ auto C FFI bridge + axon.toml + axonc check).
 
     verify <orig-dir> <axon-dir> [--spec <verify.json>] [--release-max] [--format=human|json]
         Run behavioral parity tests comparing original app vs AXON output.
+
+    bench <orig-dir> <axon-dir> [--spec <verify.json>] [--iters N] [--format=human|json]
+        Run parity-gated head-to-head benchmark (original vs AXON JIT vs --release-max).
 
     migrate <path-or-git-url> -o <out-dir> [--spec <verify.json>] [--release-max] [--format=human|json]
         One-shot pipeline: audit -> plan -> convert -> verify.
@@ -67,7 +71,7 @@ fn positional(args: &[String]) -> Vec<&str> {
             skip_next = false;
             continue;
         }
-        if a == "-o" || a == "--spec" || a == "--format" {
+        if a == "-o" || a == "--spec" || a == "--format" || a == "--iters" {
             skip_next = true;
             continue;
         }
@@ -272,6 +276,37 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("verify error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "bench" => {
+            if pos.len() < 2 {
+                eprintln!("error: `bench` requires `<orig-dir> <axon-dir>`");
+                return ExitCode::FAILURE;
+            }
+            let orig_dir = PathBuf::from(pos[0]);
+            let axon_dir = PathBuf::from(pos[1]);
+            let spec_override = get_opt(rest, "--spec").map(Path::new);
+            let iters: usize = get_opt(rest, "--iters")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5)
+                .max(1);
+            let res = (|| {
+                let spec = load_or_detect_spec(&orig_dir, spec_override)?;
+                run_bench(&orig_dir, &axon_dir, &spec, iters)
+            })();
+            match res {
+                Ok(rep) => {
+                    if json_mode {
+                        print!("{}", format_bench_json(&rep));
+                    } else {
+                        print!("{}", format_bench_human(&rep));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("bench error: {e}");
                     ExitCode::FAILURE
                 }
             }

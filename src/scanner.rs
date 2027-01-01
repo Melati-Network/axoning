@@ -215,6 +215,47 @@ pub fn scan_repo(root: &Path, display_source: &str) -> Result<RepoAudit, String>
         }
     }
 
+    // For Java multi-file packages in the same directory, link sibling class files
+    // into entrypoints and into any sibling file referencing another class name.
+    let mut java_dir_classes: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for f in &files {
+        if f.lang == SourceLang::Java && !f.is_entrypoint && !f.is_test {
+            let dir = Path::new(&f.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            java_dir_classes
+                .entry(dir)
+                .or_default()
+                .push((f.module_name.clone(), f.rel_path.clone()));
+        }
+    }
+    let root_path = root.to_path_buf();
+    for f in &mut files {
+        if f.lang == SourceLang::Java {
+            let dir = Path::new(&f.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(siblings) = java_dir_classes.get(&dir) {
+                if f.is_entrypoint {
+                    for (mname, _) in siblings {
+                        if mname != &f.module_name {
+                            f.internal_imports.insert(mname.clone());
+                        }
+                    }
+                } else if !f.is_test {
+                    let content = fs::read_to_string(root_path.join(&f.rel_path)).unwrap_or_default();
+                    for (mname, _) in siblings {
+                        if mname != &f.module_name && content.contains(mname.as_str()) {
+                            f.internal_imports.insert(mname.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let primary_lang = lang_counts
         .into_iter()
         .max_by_key(|&(_, count)| count)
@@ -366,7 +407,15 @@ fn analyze_file(
                 }
             }
             SourceLang::JsTs | SourceLang::C | SourceLang::Java => {
-                if let Some(rest) = t.strip_prefix("struct ").or_else(|| t.strip_prefix("class ")) {
+                let class_line = t
+                    .strip_prefix("public ")
+                    .or_else(|| t.strip_prefix("final "))
+                    .or_else(|| t.strip_prefix("abstract "))
+                    .unwrap_or(t);
+                if let Some(rest) = class_line
+                    .strip_prefix("struct ")
+                    .or_else(|| class_line.strip_prefix("class "))
+                {
                     let sname = rest
                         .split(['{', ' ', ':', '('])
                         .next()
@@ -690,6 +739,7 @@ fn detect_effects_and_bridges(
         || line.contains("console.log(")
         || line.contains("printf(")
         || line.contains("System.out.println(")
+        || line.contains("System.out.print(")
         || line.contains("puts(")
         || line.contains("fmt.Print")
         || line.contains("println!(")
@@ -702,6 +752,7 @@ fn detect_effects_and_bridges(
         || line.contains("file=sys.stderr")
         || line.contains("eprintln!(")
         || line.contains("os.Stderr")
+        || line.contains("System.err.")
     {
         caps.insert("ErrCap".to_string());
     }

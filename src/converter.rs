@@ -73,9 +73,16 @@ pub fn convert_repo(
     // Collect global fn -> ordered capability list for call-site forwarding.
     // Collect known struct/class names across all files so `ClassName(...)` rewrites to `ClassName.new(...)`.
     let mut known_structs: BTreeSet<String> = BTreeSet::new();
+    let mut java_static_classes: BTreeSet<String> = BTreeSet::new();
     for f in &audit.files {
         for t in &f.types_defined {
             known_structs.insert(t.clone());
+        }
+        if f.lang == SourceLang::Java && !f.is_entrypoint && !f.is_test {
+            let jsrc = fs::read_to_string(audit.root.join(&f.rel_path)).unwrap_or_default();
+            if jsrc.contains("static ") && !jsrc.contains("this.") {
+                java_static_classes.insert(f.module_name.clone());
+            }
         }
     }
 
@@ -132,7 +139,7 @@ pub fn convert_repo(
                     .unwrap_or(&[]);
                 convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, extra_structs, include_bridge, SourceLang::C)
             }
-            SourceLang::Java => convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::Java),
+            SourceLang::Java => convert_java_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, &java_static_classes, include_bridge),
             SourceLang::Go => convert_go_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, include_bridge),
             SourceLang::Rust => convert_rust_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, include_bridge),
         };
@@ -2007,6 +2014,510 @@ fn translate_rust_expr(
     inject_cap_args(&out, ctx, global_fn_caps)
 }
 
+fn map_java_type(ty: &str) -> String {
+    let t = ty.trim();
+    if let Some(inner) = t.strip_suffix("[]") {
+        return format!("List[{}]", map_java_type(inner));
+    }
+    match t {
+        "int" | "long" | "short" | "byte" | "Integer" | "Long" => "Int".to_string(),
+        "double" | "float" | "Double" | "Float" => "f64".to_string(),
+        "boolean" | "Boolean" => "Bool".to_string(),
+        "String" | "CharSequence" => "Str".to_string(),
+        "void" | "Void" => "Void".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "Int".to_string(),
+    }
+}
+
+fn strip_java_modifiers(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        if let Some(r) = s
+            .strip_prefix("public ")
+            .or_else(|| s.strip_prefix("private "))
+            .or_else(|| s.strip_prefix("protected "))
+            .or_else(|| s.strip_prefix("static "))
+            .or_else(|| s.strip_prefix("final "))
+            .or_else(|| s.strip_prefix("abstract "))
+        {
+            s = r.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_java_params(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for p in split_top_level_args(raw) {
+        let p = strip_java_modifiers(p.trim());
+        if p.is_empty() {
+            continue;
+        }
+        let words: Vec<&str> = p.split_whitespace().collect();
+        if words.len() >= 2 {
+            let pname = words.last().unwrap().trim().to_string();
+            let pty = map_java_type(&words[..words.len() - 1].join(" "));
+            out.push((pname, pty));
+        }
+    }
+    out
+}
+
+fn convert_java_file(
+    fa: &FileAudit,
+    src: &str,
+    cur_out_file: &str,
+    file_imports: &[String],
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+    known_structs: &BTreeSet<String>,
+    java_static_classes: &BTreeSet<String>,
+    include_bridge: bool,
+) -> String {
+    let mut out = build_imports_header(fa, cur_out_file, file_imports, include_bridge);
+    let lines: Vec<&str> = src.lines().collect();
+
+    // First pass: detect class name and instance fields.
+    let mut class_name = fa.module_name.clone();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut class_depth = 0i32;
+    let mut in_class = false;
+    let mut in_member = false;
+    let mut member_depth = 0i32;
+
+    for raw in &lines {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("package ") || t.starts_with("import ") {
+            continue;
+        }
+        if !in_class {
+            let s = strip_java_modifiers(t);
+            if let Some(rest) = s.strip_prefix("class ") {
+                let cn = rest.split(['{', ' ', '<']).next().unwrap_or("").trim();
+                if !cn.is_empty() {
+                    class_name = cn.to_string();
+                }
+                in_class = true;
+                class_depth = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+            }
+            continue;
+        }
+        let delta = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+        if in_member {
+            member_depth += delta;
+            class_depth += delta;
+            if member_depth <= 0 {
+                in_member = false;
+            }
+            continue;
+        }
+        if class_depth == 1 && !t.contains('(') && t.ends_with(';') && !t.contains("static ") {
+            let s = strip_java_modifiers(t.trim_end_matches(';'));
+            let decl = s.split('=').next().unwrap_or(s).trim();
+            let words: Vec<&str> = decl.split_whitespace().collect();
+            if words.len() >= 2 {
+                let fname = words.last().unwrap().trim().to_string();
+                let fty = map_java_type(&words[..words.len() - 1].join(" "));
+                fields.push((fname, fty));
+            }
+        } else if class_depth == 1 && t.contains('(') && t.contains('{') {
+            in_member = true;
+            member_depth = delta;
+        }
+        class_depth += delta;
+    }
+
+    if !fields.is_empty() {
+        let _ = writeln!(out, "struct {class_name} {{");
+        for (fn_n, fty) in &fields {
+            let _ = writeln!(out, "    {fn_n}: {fty},");
+        }
+        out.push_str("}\n\n");
+    }
+
+    // Second pass: emit constructors, instance methods, static helper methods, and main().
+    let mut i = 0usize;
+    in_class = false;
+    class_depth = 0;
+
+    while i < lines.len() {
+        let t = lines[i].trim();
+        i += 1;
+        if t.is_empty() || t.starts_with("//") || t.starts_with("package ") || t.starts_with("import ") {
+            continue;
+        }
+        if !in_class {
+            let s = strip_java_modifiers(t);
+            if s.starts_with("class ") {
+                in_class = true;
+                class_depth = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+            }
+            continue;
+        }
+        let delta = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+        if class_depth == 1 && t == "}" {
+            class_depth += delta;
+            continue;
+        }
+        if class_depth == 1 && !t.contains('(') && t.ends_with(';') {
+            class_depth += delta;
+            continue;
+        }
+        if class_depth == 1 && t.contains('(') && t.contains('{') {
+            let is_static = t.contains("static ");
+            let stripped = strip_java_modifiers(t);
+            let header = stripped.split('{').next().unwrap_or(stripped).trim();
+            let Some(lp) = header.find('(') else {
+                class_depth += delta;
+                continue;
+            };
+            let Some(rp) = find_matching_paren(header, lp) else {
+                class_depth += delta;
+                continue;
+            };
+            let before = header[..lp].trim();
+            let params_raw = &header[lp + 1..rp];
+            let words: Vec<&str> = before.split_whitespace().collect();
+
+            // Collect method body lines.
+            let mut body_lines: Vec<&str> = Vec::new();
+            let mut md = delta;
+            while md > 0 && i < lines.len() {
+                let bl = lines[i];
+                i += 1;
+                let bd = (bl.matches('{').count() as i32) - (bl.matches('}').count() as i32);
+                md += bd;
+                if md == 0 && bl.trim() == "}" {
+                    break;
+                }
+                body_lines.push(bl);
+            }
+
+            let params = parse_java_params(params_raw);
+            let is_ctor = words.len() == 1 && words[0] == class_name;
+            if is_ctor {
+                let p_str: Vec<String> = params.iter().map(|(n, ty)| format!("{n}: {ty}")).collect();
+                let _ = writeln!(out, "fn {class_name}.new({}) -> {class_name} {{", p_str.join(", "));
+                let mut assigns: Vec<(String, String)> = Vec::new();
+                let mut ctx = FnCtx {
+                    is_main: false,
+                    seen_vars: params.iter().map(|(n, _)| n.clone()).collect(),
+                    uses_fs_helper: false,
+                    uses_regex_helper: false,
+                    uses_parse_int_helper: false,
+                    known_structs: known_structs.clone(),
+                };
+                for bl in body_lines {
+                    let bt = bl.trim().trim_end_matches(';');
+                    if let Some(rest) = bt.strip_prefix("this.") {
+                        if let Some((f, v)) = rest.split_once('=') {
+                            let tv = translate_java_expr(v.trim(), &mut ctx, global_fn_caps, java_static_classes);
+                            assigns.push((f.trim().to_string(), tv));
+                        }
+                    }
+                }
+                let fld_inits: Vec<String> = assigns.iter().map(|(f, v)| format!("{f}: {v}")).collect();
+                let _ = writeln!(out, "    return {class_name} {{ {} }}", fld_inits.join(", "));
+                out.push_str("}\n\n");
+                continue;
+            }
+
+            if words.len() >= 2 {
+                let fname = words.last().unwrap().trim();
+                let ret_raw = words[..words.len() - 1].join(" ");
+                let ret_ty = map_java_type(&ret_raw);
+                let is_main = is_static && fname == "main";
+                let mut ctx = FnCtx {
+                    is_main,
+                    seen_vars: params.iter().map(|(n, _)| n.clone()).collect(),
+                    uses_fs_helper: false,
+                    uses_regex_helper: false,
+                    uses_parse_int_helper: false,
+                    known_structs: known_structs.clone(),
+                };
+                if is_main {
+                    out.push_str("pub fn main(sys: SysCaps) -> Int {\n");
+                } else if !is_static && !fields.is_empty() {
+                    let mut ps = vec!["self".to_string()];
+                    for (n, ty) in &params {
+                        ps.push(format!("{n}: {ty}"));
+                    }
+                    let cap_ps = cap_param_list(global_fn_caps.get(&format!("{class_name}__{fname}")));
+                    for cp in cap_ps {
+                        ps.push(cp);
+                    }
+                    let ret_sig = if ret_ty == "Void" { String::new() } else { format!(" -> {ret_ty}") };
+                    let _ = writeln!(out, "fn {class_name}.{fname}({}){ret_sig} {{", ps.join(", "));
+                } else {
+                    let mut ps: Vec<String> = params.iter().map(|(n, ty)| format!("{n}: {ty}")).collect();
+                    let cap_ps = cap_param_list(global_fn_caps.get(fname));
+                    for cp in cap_ps {
+                        ps.push(cp);
+                    }
+                    let ret_sig = if ret_ty == "Void" { String::new() } else { format!(" -> {ret_ty}") };
+                    let _ = writeln!(out, "fn {fname}({}){ret_sig} {{", ps.join(", "));
+                }
+
+                let mut indent = 1usize;
+                let mut has_explicit_return = false;
+                for bl in body_lines {
+                    let bt = bl.trim();
+                    if bt.is_empty() || bt.starts_with("//") {
+                        continue;
+                    }
+                    if bt == "}" {
+                        indent = indent.saturating_sub(1);
+                        let _ = writeln!(out, "{}}}", "    ".repeat(indent));
+                        continue;
+                    }
+                    if bt.starts_with("} else ") {
+                        indent = indent.saturating_sub(1);
+                        let _ = writeln!(out, "{}}} else {{", "    ".repeat(indent));
+                        indent += 1;
+                        continue;
+                    }
+                    let stmt = translate_java_stmt(bt, &mut ctx, global_fn_caps, java_static_classes);
+                    if stmt.starts_with("return ") {
+                        has_explicit_return = true;
+                    }
+                    let _ = writeln!(out, "{}{stmt}", "    ".repeat(indent));
+                    if stmt.ends_with('{') {
+                        indent += 1;
+                    }
+                }
+                while indent > 1 {
+                    indent -= 1;
+                    let _ = writeln!(out, "{}}}", "    ".repeat(indent));
+                }
+                if is_main && !has_explicit_return {
+                    out.push_str("    return 0\n");
+                }
+                out.push_str("}\n\n");
+                continue;
+            }
+        }
+        class_depth += delta;
+    }
+    out
+}
+
+fn cap_param_list(caps: Option<&Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(cs) = caps {
+        for c in cs {
+            match c.as_str() {
+                "OutCap" => out.push("out: OutCap".to_string()),
+                "ErrCap" => out.push("err: ErrCap".to_string()),
+                "FsReadCap" => out.push("fs: FsReadCap".to_string()),
+                "FsCap" => out.push("fs: FsCap".to_string()),
+                "EnvCap" => out.push("env: EnvCap".to_string()),
+                "ClockCap" => out.push("clock: ClockCap".to_string()),
+                "InCap" => out.push("stdin: InCap".to_string()),
+                "NetCap" => out.push("net: NetCap".to_string()),
+                "FfiCap" => out.push("ffi: FfiCap".to_string()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn translate_java_stmt(
+    raw: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+    java_static_classes: &BTreeSet<String>,
+) -> String {
+    let t = raw.trim().trim_end_matches(';').trim();
+    if let Some(rest) = t.strip_prefix("return ") {
+        let e = translate_java_expr(rest.trim(), ctx, global_fn_caps, java_static_classes);
+        return format!("return {e}");
+    }
+    if t == "return" {
+        return "return".to_string();
+    }
+    if t.starts_with("if ") || t.starts_with("if(") {
+        let after = t.trim_start_matches("if").trim();
+        let body = after.trim_end_matches('{').trim();
+        let cond = body
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(body);
+        let tc = translate_java_expr(cond, ctx, global_fn_caps, java_static_classes);
+        return format!("if {tc} {{");
+    }
+    if t.starts_with("while ") || t.starts_with("while(") {
+        let after = t.trim_start_matches("while").trim();
+        let body = after.trim_end_matches('{').trim();
+        let cond = body
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(body);
+        let tc = translate_java_expr(cond, ctx, global_fn_caps, java_static_classes);
+        return format!("while {tc} {{");
+    }
+    if t.starts_with("for ") || t.starts_with("for(") {
+        if let Some(lp) = t.find('(') {
+            if let Some(rp) = find_matching_paren(t, lp) {
+                let hdr = t[lp + 1..rp].trim();
+                // Enhanced for: `Order o : orders`
+                if !hdr.contains(';') {
+                    if let Some((lhs, rhs)) = hdr.split_once(':') {
+                        let var_name = lhs.split_whitespace().last().unwrap_or("item");
+                        let it = translate_java_expr(rhs.trim(), ctx, global_fn_caps, java_static_classes);
+                        ctx.seen_vars.insert(var_name.to_string());
+                        return format!("for {var_name} in {it} {{");
+                    }
+                }
+                // Classic for: `int i = 0; i < n; i++`
+                let parts: Vec<&str> = hdr.split(';').collect();
+                if parts.len() == 3 {
+                    let init = parts[0].trim();
+                    let cond = parts[1].trim();
+                    if let Some((lhs, start_s)) = init.split_once('=') {
+                        let vname = lhs.split_whitespace().last().unwrap_or("i");
+                        let start_e = translate_java_expr(start_s.trim(), ctx, global_fn_caps, java_static_classes);
+                        let end_e = if let Some((_, rhs)) = cond.split_once('<') {
+                            translate_java_expr(rhs.trim(), ctx, global_fn_caps, java_static_classes)
+                        } else {
+                            "0".to_string()
+                        };
+                        ctx.seen_vars.insert(vname.to_string());
+                        return format!("for {vname} in {start_e}..{end_e} {{");
+                    }
+                }
+            }
+        }
+    }
+    // `System.out.println(...)` / `System.out.print(...)` / `System.err.println(...)`
+    if t.starts_with("System.out.println(") || t.starts_with("System.out.print(") || t.starts_with("System.err.println(") {
+        return translate_java_expr(t, ctx, global_fn_caps, java_static_classes);
+    }
+    // Typed variable declaration: `[final] Type name = expr`
+    if let Some((lhs, rhs)) = split_top_level_assign(t) {
+        let is_final = lhs.trim_start().starts_with("final ");
+        let lhs_clean = strip_java_modifiers(lhs.trim());
+        let words: Vec<&str> = lhs_clean.split_whitespace().collect();
+        if words.len() >= 2 && !lhs_clean.contains('.') {
+            let vname = words.last().unwrap().trim().to_string();
+            let vty = map_java_type(&words[..words.len() - 1].join(" "));
+            let mut val_raw = rhs.trim().to_string();
+            if val_raw.starts_with('{') && val_raw.ends_with('}') && vty.starts_with("List[") {
+                val_raw = format!("[{}]", &val_raw[1..val_raw.len() - 1]);
+            }
+            let val = translate_java_expr(&val_raw, ctx, global_fn_caps, java_static_classes);
+            let kw = if is_final { "let" } else { "var" };
+            ctx.seen_vars.insert(vname.clone());
+            return format!("{kw} {vname}: {vty} = {val}");
+        }
+        let l_expr = translate_java_expr(lhs.trim(), ctx, global_fn_caps, java_static_classes);
+        let r_expr = translate_java_expr(rhs.trim(), ctx, global_fn_caps, java_static_classes);
+        return format!("{l_expr} = {r_expr}");
+    }
+    translate_java_expr(t, ctx, global_fn_caps, java_static_classes)
+}
+
+fn translate_java_expr(
+    raw: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+    java_static_classes: &BTreeSet<String>,
+) -> String {
+    let mut s = raw.trim().to_string();
+    // `new Foo(a, b)` -> `Foo.new(a, b)`
+    while let Some(pos) = find_outside_strings(&s, "new ") {
+        let after = &s[pos + 4..];
+        let name_end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let cname = &after[..name_end];
+        if cname.is_empty() {
+            break;
+        }
+        let rest = &after[name_end..];
+        if rest.trim_start().starts_with('(') {
+            s.replace_range(pos..pos + 4 + name_end, &format!("{cname}.new"));
+        } else {
+            break;
+        }
+    }
+    // `String.valueOf(x)` -> `(x).to_str()`
+    while let Some(pos) = find_outside_strings(&s, "String.valueOf(") {
+        let lp = pos + "String.valueOf".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let inner = s[lp + 1..rp].trim().to_string();
+            let t_inner = translate_java_expr(&inner, ctx, global_fn_caps, java_static_classes);
+            s.replace_range(pos..rp + 1, &format!("({t_inner}).to_str()"));
+        } else {
+            break;
+        }
+    }
+    // `Integer.parseInt(x)` -> `str_to_int(x)`
+    while let Some(pos) = find_outside_strings(&s, "Integer.parseInt(") {
+        let lp = pos + "Integer.parseInt".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let inner = s[lp + 1..rp].trim().to_string();
+            let t_inner = translate_java_expr(&inner, ctx, global_fn_caps, java_static_classes);
+            s.replace_range(pos..rp + 1, &format!("str_to_int({t_inner})"));
+        } else {
+            break;
+        }
+    }
+    let out_cap = if ctx.is_main { "sys.out" } else { "out" };
+    let err_cap = if ctx.is_main { "sys.err" } else { "err" };
+    s = replace_outside_strings(&s, "System.out.println(", &format!("{out_cap}.println("), true);
+    s = replace_outside_strings(&s, "System.out.print(", &format!("{out_cap}.print("), true);
+    s = replace_outside_strings(&s, "System.err.println(", &format!("{err_cap}.println("), true);
+    s = replace_word(&s, "this", "self");
+    s = replace_outside_strings(&s, ".toUpperCase()", ".to_upper()", false);
+    s = replace_outside_strings(&s, ".toLowerCase()", ".to_lower()", false);
+    s = replace_outside_strings(&s, ".length()", ".len()", false);
+    s = replace_outside_strings(&s, ".length", ".len()", false);
+    // Strip static utility class qualifiers: `Pricing.finalTotal(` -> `finalTotal(`
+    for sc in java_static_classes {
+        let pat = format!("{sc}.");
+        s = replace_outside_strings(&s, &pat, "", true);
+    }
+    inject_cap_args(&s, ctx, global_fn_caps)
+}
+
+fn split_top_level_assign(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { b[i - 1] } else { 0 };
+                let next = b.get(i + 1).copied().unwrap_or(0);
+                if matches!(prev, b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/') || next == b'=' {
+                    continue;
+                }
+                return Some((&s[..i], &s[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn inject_cap_args(
     s: &str,
     ctx: &FnCtx,
@@ -2656,6 +3167,33 @@ fn write_manifest_and_report(
         gfiles.join(", ")
     );
     fs::write(out_dir.join("axoning.manifest.json"), manifest).map_err(|e| e.to_string())?;
+
+    let raw_name = out_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Path::new(&audit.display_source).file_name().and_then(|s| s.to_str()))
+        .unwrap_or("migrated-app");
+    let pkg_name: String = raw_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let pkg_name = if pkg_name.trim_matches('-').is_empty() {
+        "migrated-app".to_string()
+    } else {
+        pkg_name
+    };
+    let links_toml = match bridge_so {
+        Some(p) => {
+            let rel = p.strip_prefix(out_dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            format!("[\"{rel}\"]")
+        }
+        None => "[]".to_string(),
+    };
+    let axon_toml = format!(
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"main.ax\"\n\n[build]\nlinks = {links_toml}\ntest_dir = \"tests\"\n"
+    );
+    fs::write(out_dir.join("axon.toml"), axon_toml).map_err(|e| e.to_string())?;
 
     let mut report = String::new();
     let _ = writeln!(report, "# AXONING Migration Report\n");
