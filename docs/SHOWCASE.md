@@ -2,12 +2,13 @@
 
 Generated live by `./scripts/run_showcase.sh` on Linux x86-64.
 
-## 1. Full 8-Sample Parity Matrix (16/16 Runs)
+## 1. Full 9-Sample Parity Matrix (18/18 Runs)
 
 | Sample | Language | JIT Parity | `--release-max` Parity | Native Binary Size |
 | :--- | :--- | :--- | :--- | ---: |
 | `samples/py_ledger` | `py` | `100.0%` | `100.0%` | 21648 B |
 | `samples/js_inventory` | `js` | `100.0%` | `100.0%` | 16680 B |
+| `samples/ts_budget` | `ts` | `100.0%` | `100.0%` | 16672 B |
 | `samples/c_metrics` | `c` | `100.0%` | `100.0%` | 16664 B |
 | `samples/go_stats` | `go` | `100.0%` | `100.0%` | 16712 B |
 | `samples/rs_cipher` | `rs` | `100.0%` | `100.0%` | 16584 B |
@@ -19,9 +20,9 @@ Generated live by `./scripts/run_showcase.sh` on Linux x86-64.
 
 ```text
 axoning bench (3 iterations, parity=100.0%):
-  original:         avg=213.99 ms  min=204.21 ms
-  axon jit:         avg=5.43 ms  min=4.44 ms  (39.44x vs orig)
-  axon release-max: avg=1.74 ms  min=1.61 ms  (122.80x vs orig)
+  original:         avg=164.13 ms  min=162.92 ms
+  axon jit:         avg=3.59 ms  min=3.32 ms  (45.75x vs orig)
+  axon release-max: avg=1.46 ms  min=1.41 ms  (112.22x vs orig)
 ```
 
 ## 3. Zero-Bridge Native Lowering Highlights

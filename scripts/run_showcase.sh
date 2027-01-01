@@ -7,7 +7,7 @@ OUT_MD="$ROOT/docs/SHOWCASE.md"
 TMP_ROOT="$(mktemp -d /tmp/s5_showcase_XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-SAMPLES=(py_ledger js_inventory c_metrics go_stats rs_cipher java_orders py_webhook py_log_analyzer)
+SAMPLES=(py_ledger js_inventory ts_budget c_metrics go_stats rs_cipher java_orders py_webhook py_log_analyzer)
 
 mkdir -p "$ROOT/docs"
 {
@@ -15,7 +15,7 @@ mkdir -p "$ROOT/docs"
   echo ""
   echo "Generated live by \`./scripts/run_showcase.sh\` on Linux x86-64."
   echo ""
-  echo "## 1. Full 8-Sample Parity Matrix (16/16 Runs)"
+  echo "## 1. Full 9-Sample Parity Matrix (18/18 Runs)"
   echo ""
   echo "| Sample | Language | JIT Parity | \`--release-max\` Parity | Native Binary Size |"
   echo "| :--- | :--- | :--- | :--- | ---: |"

@@ -51,6 +51,6 @@ axoning doctor     # verify axonc, gcc, git, python3, node, go, rustc, javac, ja
 - Never drop regex, hashing, JSON parsing, networking, or database logic — wrap only stdlib features not yet native in `shims/*.c` and call them through `extern "C"` with `FfiCap` or `SysCaps`.
 - Keep all capabilities explicit (`OutCap`, `ErrCap`, `InCap`, `FsReadCap`, `FsCap`, `EnvCap`, `ClockCap`, `NetCap`, `FfiCap`).
 - Converted projects include `axon.toml` so `axonc check` and `axonc run` work inside `<out-dir>` without extra flags.
-- Verified reference samples (`samples/`, see `docs/SHOWCASE.md` and `scripts/run_showcase.sh`): `py_ledger`, `js_inventory`, `c_metrics`, `go_stats`, `rs_cipher`, `java_orders`, `py_webhook` (zero FFI bridge), and `py_log_analyzer` (zero FFI bridge).
+- Verified reference samples (`samples/`, see `docs/SHOWCASE.md` and `scripts/run_showcase.sh`): `py_ledger`, `js_inventory`, `ts_budget` (zero FFI bridge), `c_metrics`, `go_stats`, `rs_cipher`, `java_orders`, `py_webhook` (zero FFI bridge), and `py_log_analyzer` (zero FFI bridge).
 - Prebuilt binaries are configured for 4 targets (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `win64`) in `.github/workflows/release.yml`, with `scripts/install.sh`, `scripts/install.ps1`, Homebrew, and Scoop manifests.
 - For complex dynamic repos, run `axoning prompt <repo>` to generate a wave-by-wave migration brief and finish each wave from Wave 0 (leaves) up to `main.ax`.

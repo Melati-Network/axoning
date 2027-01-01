@@ -1,0 +1,9 @@
+{
+  "orig_cmd": ["node", "main.ts"],
+  "cases": [
+    {
+      "name": "ts_quarterly_budget",
+      "args": []
+    }
+  ]
+}

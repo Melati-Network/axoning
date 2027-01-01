@@ -600,3 +600,37 @@ fn test_stage5_migrate_and_verify_py_log_analyzer_jit_and_release_max() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn test_stage6_migrate_and_verify_ts_budget_jit_and_release_max() {
+    let src = sample("ts_budget");
+    let out = std::env::temp_dir().join(format!("axoning_s6_ts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/ts_budget").expect("scan ts_budget");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert ts_budget");
+    assert!(
+        cr.bridge_so.is_none(),
+        "expected zero FFI bridge for ts_budget"
+    );
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let toml_text = std::fs::read_to_string(out.join("axon.toml")).expect("axon.toml");
+    assert!(
+        toml_text.contains("links = []"),
+        "expected empty links in axon.toml: {toml_text}"
+    );
+
+    let spec = load_or_detect_spec(&src, None).expect("spec ts_budget");
+    let vr_jit = verify_parity(&src, &out, &spec, false).expect("verify ts_budget jit");
+    assert_eq!(vr_jit.failed, 0, "jit parity failed: {vr_jit:?}");
+    assert_eq!(vr_jit.parity_percent, 100.0);
+
+    let vr_rm = verify_parity(&src, &out, &spec, true).expect("verify ts_budget release-max");
+    assert_eq!(vr_rm.failed, 0, "release-max parity failed: {vr_rm:?}");
+    assert_eq!(vr_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+

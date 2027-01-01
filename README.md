@@ -126,6 +126,7 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 | [`samples/py_webhook/`](./samples/py_webhook/) | Python 3 | `InCap` stdin, `EnvCap`, native `json_get` + `sha256_hex` + `base64_encode` (**zero FFI bridge**) |
 | [`samples/py_log_analyzer/`](./samples/py_log_analyzer/) | Python 3 | Multi-file JSON log digest & badge encoder with `InCap`, `EnvCap`, native `sha256_hex` + `base64_encode` (**zero FFI bridge**) |
 | [`samples/js_inventory/`](./samples/js_inventory/) | Node.js | CommonJS multi-file imports, loops, string/void inference |
+| [`samples/ts_budget/`](./samples/ts_budget/) | TypeScript | Multi-file ES module imports (`.ts`), typed params/returns/for-loops (**zero FFI bridge**) |
 | [`samples/c_metrics/`](./samples/c_metrics/) | C | Header + multi-file C, `printf`, JIT & `--release-max` parity vs `gcc` |
 | [`samples/go_stats/`](./samples/go_stats/) | Go | Multi-file package, struct + method, slice loops, JIT & `--release-max` parity vs `go build` |
 | [`samples/rs_cipher/`](./samples/rs_cipher/) | Rust | Multi-file module (`mod`/`use`), struct + `impl`, JIT & `--release-max` parity vs `rustc -O` |
@@ -135,6 +136,6 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 
 ## Documentation
 
-- **[Migration Showcase](./docs/SHOWCASE.md)** — Live measured 8-sample × 2-mode parity matrix & head-to-head benchmark (`./scripts/run_showcase.sh`).
+- **[Migration Showcase](./docs/SHOWCASE.md)** — Live measured 9-sample × 2-mode parity matrix & head-to-head benchmark (`./scripts/run_showcase.sh`).
 - **[Migration Guide](./docs/GUIDE.md)** — `axoning.verify.json` spec, hybrid C FFI bridge strategy, and AI agent loop.
 - **[Architecture](./docs/ARCHITECTURE.md)** — Scanner, Kahn topological planner, bridge generator, transpiler, and parity verifier internals.

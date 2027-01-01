@@ -1085,7 +1085,7 @@ fn translate_c_like_line(
                     .trim_start_matches("var ")
                     .trim_start_matches("int ");
                 if let Some((var, start)) = init.split_once('=') {
-                    let var = var.trim();
+                    let var = var.split(':').next().unwrap_or(var).trim();
                     let start = start.trim();
                     let bound = parts[1]
                         .split('<')
