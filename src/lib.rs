@@ -5,6 +5,7 @@ pub mod agent_prompt;
 pub mod axonc;
 pub mod bench;
 pub mod converter;
+pub mod doctor;
 pub mod ffi_bridge;
 pub mod planner;
 pub mod scanner;

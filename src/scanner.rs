@@ -784,7 +784,12 @@ fn detect_effects_and_bridges(
     {
         caps.insert("EnvCap".to_string());
     }
-    if line.contains("os.Stdin") || line.contains("io::stdin") || line.contains("bufio.NewScanner(os.Stdin)") {
+    if line.contains("os.Stdin")
+        || line.contains("io::stdin")
+        || line.contains("bufio.NewScanner(os.Stdin)")
+        || line.contains("sys.stdin.read(")
+        || line.contains("sys.stdin.readline(")
+    {
         caps.insert("InCap".to_string());
     }
     if line.contains("time.time(")
@@ -818,11 +823,13 @@ fn detect_effects_and_bridges(
         caps.insert("FfiCap".to_string());
         bridges.insert("regex".to_string());
     }
-    if line.contains("hashlib") || line.contains("sha256") || line.contains("fnv1a") || line.contains("createHash") {
+    // `hashlib.sha256` maps to native pure AXON `sha256_hex` (zero FFI bridge!).
+    if line.contains("fnv1a") || line.contains("createHash") || line.contains("hashlib.md5") || line.contains("hashlib.sha1") || line.contains("hmac.") {
         caps.insert("FfiCap".to_string());
         bridges.insert("hash".to_string());
     }
-    if line.contains("json.loads") || line.contains("JSON.parse") || line.contains("json_get_int") {
+    // Python `json.loads` maps to native pure AXON `json_get` (zero FFI bridge!).
+    if line.contains("JSON.parse") || line.contains("json_get_int") || line.contains("json_get_str") {
         caps.insert("FfiCap".to_string());
         bridges.insert("json".to_string());
     }

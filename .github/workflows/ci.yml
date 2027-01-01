@@ -15,6 +15,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Go and Java verifiers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq golang-go openjdk-21-jdk-headless > /dev/null
+
       - name: Install axonc compiler
         run: cargo install --git https://github.com/Melati-Network/axon-lang.git
 
@@ -23,6 +28,14 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Verify toolchain health & all 7 samples parity
+        run: |
+          ./target/release/axoning doctor
+          for s in py_ledger js_inventory c_metrics go_stats rs_cipher java_orders py_webhook; do
+            ./target/release/axoning migrate "samples/$s" -o "/tmp/ci_mig_$s" --release-max
+            rm -rf "/tmp/ci_mig_$s"
+          done
 
       - name: Validate skill installer script
         run: bash -n scripts/install-skill.sh

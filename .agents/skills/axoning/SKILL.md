@@ -16,11 +16,12 @@ description: >-
 
 For the detailed agentic repair workflow and `axoning.verify.json` schema, read [references/workflow.md](./references/workflow.md).
 
-## 1. CLI Check
+## 1. CLI Check & Doctor
 
 ```bash
 command -v axoning || cargo install --git https://github.com/Melati-Network/axoning.git
 command -v axonc   || cargo install --git https://github.com/Melati-Network/axon-lang.git
+axoning doctor     # verify axonc, gcc, git, python3, node, go, rustc, javac, java
 ```
 
 ## 2. Standard Migration Loop
@@ -29,12 +30,13 @@ command -v axonc   || cargo install --git https://github.com/Melati-Network/axon
    `axoning audit <repo> --format=json`
 2. **Plan** bottom-up topological waves and propagated capability contracts:
    `axoning plan <repo> --format=json`
-3. **Convert** into a multi-file AXON v1.0 project (with automatic C FFI bridge + runnable `axon.toml`):
+3. **Convert** into a multi-file AXON v1.0 project (with native stdlib lowering where available, automatic C FFI bridge only when needed, and runnable `axon.toml`):
    `axoning convert <repo> -o <out-dir>`
    *(Or run steps 1–4 in one shot with `axoning migrate <repo> -o <out-dir>`.)*
 4. **Repair any remaining diagnostics** using `axonc check <out-dir>/main.ax --diag=ai-json`:
    - Apply every `deterministic_fixes` entry.
-   - Preserve external library behavior via `shims/axoning_bridge.c` (`extern "C"` guarded by `FfiCap`/`SysCaps`) — **never delete features**.
+   - Prefer native AXON v1.0 built-ins (`sha256_hex`, `base64_encode`/`base64_decode`, `json_get`/`json_escape`, `NetCap.http_get`/`http_post`, `InCap`, `EnvCap`) with zero FFI bridge (`links = []`).
+   - Preserve any remaining external library behavior via `shims/axoning_bridge.c` (`extern "C"` guarded by `FfiCap`/`SysCaps`) — **never delete features**.
 5. **Verify 100% behavioral parity** against the original app:
    `axoning verify <orig-dir> <out-dir> [--release-max] --format=json`
    Stop only when `"parity_percent": 100.0` and `"failed": 0`.
@@ -45,7 +47,9 @@ command -v axonc   || cargo install --git https://github.com/Melati-Network/axon
 
 ## 3. Rules to Guarantee Zero Lost Features
 
-- Never drop regex, hashing, JSON parsing, networking, or database logic — wrap missing stdlib features in `shims/*.c` and call them through `extern "C"` with `FfiCap` or `SysCaps`.
+- Lower Python `hashlib.sha256(...).hexdigest()`, `base64.b64encode(...).decode()`, `json.loads(...)` / `obj["key"]`, `sys.stdin.read()` / `readline()`, `os.environ.get(...)`, and `s[:n]` slices directly to native AXON stdlib with zero C bridge.
+- Never drop regex, hashing, JSON parsing, networking, or database logic — wrap only stdlib features not yet native in `shims/*.c` and call them through `extern "C"` with `FfiCap` or `SysCaps`.
 - Keep all capabilities explicit (`OutCap`, `ErrCap`, `InCap`, `FsReadCap`, `FsCap`, `EnvCap`, `ClockCap`, `NetCap`, `FfiCap`).
 - Converted projects include `axon.toml` so `axonc check` and `axonc run` work inside `<out-dir>` without extra flags.
+- Verified reference samples (`samples/`): `py_ledger`, `js_inventory`, `c_metrics`, `go_stats`, `rs_cipher`, `java_orders`, and `py_webhook` (zero FFI bridge).
 - For complex dynamic repos, run `axoning prompt <repo>` to generate a wave-by-wave migration brief and finish each wave from Wave 0 (leaves) up to `main.ax`.

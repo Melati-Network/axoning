@@ -1,0 +1,13 @@
+{
+  "orig_cmd": ["python3", "main.py"],
+  "cases": [
+    {
+      "name": "signed_webhook_event",
+      "args": [],
+      "stdin": "{\"event\":\"deploy\",\"user\":\"rifo\"}",
+      "env": {
+        "WEBHOOK_SECRET": "axon-prod-42"
+      }
+    }
+  ]
+}

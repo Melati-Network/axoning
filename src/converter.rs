@@ -261,9 +261,11 @@ fn cap_param_name(cap: &str) -> &'static str {
     match cap {
         "OutCap" => "out",
         "ErrCap" => "err",
+        "InCap" => "stdin",
         "FsCap" | "FsReadCap" => "fs",
         "EnvCap" => "env",
         "ClockCap" => "clock",
+        "NetCap" => "net",
         "FfiCap" => "ffi",
         _ => "cap",
     }
@@ -274,10 +276,12 @@ fn cap_arg_expr(cap: &str, is_main: bool) -> &'static str {
         match cap {
             "OutCap" => "sys.out",
             "ErrCap" => "sys.err",
+            "InCap" => "sys.stdin",
             "FsCap" => "sys.fs",
             "FsReadCap" => "sys.fs.read_only(\".\")",
             "EnvCap" => "sys.env",
             "ClockCap" => "sys.clock",
+            "NetCap" => "sys.net",
             "FfiCap" => "sys.ffi",
             _ => "sys",
         }
@@ -593,6 +597,7 @@ fn emit_py_function(
     let mut body = String::new();
     let mut has_return = false;
     let mut init_assigns: Vec<(String, String)> = Vec::new();
+    let mut json_vars: BTreeSet<String> = BTreeSet::new();
 
     while i < lines.len() {
         let lr = lines[i];
@@ -673,8 +678,9 @@ fn emit_py_function(
         if let Some(rest) = lt.strip_prefix("if ") {
             if rest.ends_with(':') {
                 let cond = rest.trim_end_matches(':').trim();
+                let cond_ax = rewrite_py_json_subscripts(&translate_expr(cond, &mut ctx, global_fn_caps), &json_vars);
                 push_indent(&mut body, depth);
-                let _ = writeln!(body, "if {} {{", translate_expr(cond, &mut ctx, global_fn_caps));
+                let _ = writeln!(body, "if {cond_ax} {{");
                 block_stack.push(ind);
                 i += 1;
                 continue;
@@ -683,8 +689,9 @@ fn emit_py_function(
         if let Some(rest) = lt.strip_prefix("while ") {
             if rest.ends_with(':') {
                 let cond = rest.trim_end_matches(':').trim();
+                let cond_ax = rewrite_py_json_subscripts(&translate_expr(cond, &mut ctx, global_fn_caps), &json_vars);
                 push_indent(&mut body, depth);
-                let _ = writeln!(body, "while {} {{", translate_expr(cond, &mut ctx, global_fn_caps));
+                let _ = writeln!(body, "while {cond_ax} {{");
                 block_stack.push(ind);
                 i += 1;
                 continue;
@@ -717,7 +724,19 @@ fn emit_py_function(
             }
         }
 
-        let stmt = translate_stmt(lt, &mut ctx, global_fn_caps);
+        if let Some((lhs, rhs)) = split_top_level_assign(lt) {
+            let lhs_id = lhs.trim();
+            if rhs.contains("json.loads(")
+                && !lhs_id.is_empty()
+                && lhs_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                json_vars.insert(lhs_id.to_string());
+            }
+        }
+        let stmt = rewrite_py_json_subscripts(
+            &translate_stmt(lt, &mut ctx, global_fn_caps),
+            &json_vars,
+        );
         if stmt.starts_with("return ") {
             has_return = true;
         }
@@ -2518,6 +2537,76 @@ fn split_top_level_assign(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn rewrite_py_prefix_slice(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(pos) = find_outside_strings(&out, "[:") {
+        let Some(end_rel) = out[pos + 2..].find(']') else {
+            break;
+        };
+        let end_expr = out[pos + 2..pos + 2 + end_rel].trim().to_string();
+        if end_expr.is_empty() || end_expr.contains(':') {
+            break;
+        }
+        // Only rewrite when immediately preceded by an identifier (e.g. `digest[:16]`).
+        let mut id_start = pos;
+        while id_start > 0 {
+            let c = out.as_bytes()[id_start - 1];
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                id_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if id_start == pos {
+            break;
+        }
+        out.replace_range(pos..pos + 2 + end_rel + 1, &format!(".slice(0, {end_expr})"));
+    }
+    out
+}
+
+fn rewrite_py_json_subscripts(s: &str, json_vars: &BTreeSet<String>) -> String {
+    if json_vars.is_empty() {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for var in json_vars {
+        let pat = format!("{var}[");
+        let mut from = 0usize;
+        while let Some(rel) = find_outside_strings(&out[from..], &pat) {
+            let pos = from + rel;
+            let prev_ok = pos == 0
+                || !(out.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    || out.as_bytes()[pos - 1] == b'_'
+                    || out.as_bytes()[pos - 1] == b'.');
+            if !prev_ok {
+                from = pos + pat.len();
+                continue;
+            }
+            let key_start = pos + pat.len();
+            let Some(quote) = out.as_bytes().get(key_start).copied().filter(|&b| b == b'"' || b == b'\'') else {
+                from = key_start;
+                continue;
+            };
+            let after_q = &out[key_start + 1..];
+            let Some(end_q) = after_q.find(quote as char) else {
+                break;
+            };
+            if !after_q[end_q + 1..].starts_with(']') {
+                from = key_start;
+                continue;
+            }
+            let key = after_q[..end_q].to_string();
+            let end_pos = key_start + 1 + end_q + 2;
+            let repl = format!("match json_get({var}, \"{key}\") {{ Some(jv) => jv, None => \"\" }}");
+            let repl_len = repl.len();
+            out.replace_range(pos..end_pos, &repl);
+            from = pos + repl_len;
+        }
+    }
+    out
+}
+
 fn inject_cap_args(
     s: &str,
     ctx: &FnCtx,
@@ -2589,6 +2678,81 @@ fn translate_expr(
     // `sys.argv[1:]` / `process.argv.slice(2)` -> `sys.args()`
     s = replace_outside_strings(&s, "sys.argv[1:]", "sys.args()", false);
     s = replace_outside_strings(&s, "process.argv.slice(2)", "sys.args()", false);
+
+    // Stage 4 native stdlib rewrites (zero FFI bridge needed!)
+    let stdin_cap = if ctx.is_main { "sys.stdin" } else { "stdin" };
+    s = replace_outside_strings(&s, "sys.stdin.read()", &format!("{stdin_cap}.read_all()"), false);
+    s = replace_outside_strings(&s, "sys.stdin.readline()", &format!("match {stdin_cap}.read_line() {{ Some(v) => v, None => \"\" }}"), false);
+
+    // `hashlib.sha256(X.encode()).hexdigest()` -> `sha256_hex(X)`
+    while let Some(pos) = find_outside_strings(&s, "hashlib.sha256(") {
+        let lp = pos + "hashlib.sha256".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let mut inner = s[lp + 1..rp].trim().to_string();
+            if let Some(stripped) = inner.strip_suffix(".encode()") {
+                inner = stripped.trim().to_string();
+            }
+            if inner.starts_with('(') && inner.ends_with(')') && find_matching_paren(&inner, 0) == Some(inner.len() - 1) {
+                inner = inner[1..inner.len() - 1].trim().to_string();
+            }
+            let after = &s[rp + 1..];
+            if let Some(rest_len) = after.strip_prefix(".hexdigest()").map(|_| ".hexdigest()".len()) {
+                s.replace_range(pos..rp + 1 + rest_len, &format!("sha256_hex({inner})"));
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // `base64.b64encode(X.encode()).decode()` -> `base64_encode(X)`
+    while let Some(pos) = find_outside_strings(&s, "base64.b64encode(") {
+        let lp = pos + "base64.b64encode".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let mut inner = s[lp + 1..rp].trim().to_string();
+            if let Some(stripped) = inner.strip_suffix(".encode()") {
+                inner = stripped.trim().to_string();
+            }
+            if inner.starts_with('(') && inner.ends_with(')') && find_matching_paren(&inner, 0) == Some(inner.len() - 1) {
+                inner = inner[1..inner.len() - 1].trim().to_string();
+            }
+            let after = &s[rp + 1..];
+            let extra = if after.starts_with(".decode()") { ".decode()".len() } else { 0 };
+            s.replace_range(pos..rp + 1 + extra, &format!("base64_encode({inner})"));
+        } else {
+            break;
+        }
+    }
+
+    // `os.environ.get(key, default)` -> `match env.get(key) { Some(v) => v, None => default }`
+    while let Some(pos) = find_outside_strings(&s, "os.environ.get(") {
+        let lp = pos + "os.environ.get".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let inner = s[lp + 1..rp].trim().to_string();
+            let args = split_top_level_args(&inner);
+            let env_cap = if ctx.is_main { "sys.env" } else { "env" };
+            let key = args.first().map(|a| a.trim()).unwrap_or("\"\"");
+            let def = args.get(1).map(|a| a.trim()).unwrap_or("\"\"");
+            s.replace_range(pos..=rp, &format!("match {env_cap}.get({key}) {{ Some(v) => v, None => {def} }}"));
+        } else {
+            break;
+        }
+    }
+
+    // `json.loads(x)` -> `x` (accessed via native `json_get`)
+    while let Some(pos) = find_outside_strings(&s, "json.loads(") {
+        let lp = pos + "json.loads".len();
+        if let Some(rp) = find_matching_paren(&s, lp) {
+            let inner = s[lp + 1..rp].trim().to_string();
+            s.replace_range(pos..=rp, &inner);
+        } else {
+            break;
+        }
+    }
+
+    // Simple Python prefix slice `ident[:n]` -> `ident.slice(0, n)`
+    s = rewrite_py_prefix_slice(&s);
 
     // `open(path).read()` / `fs.readFileSync(path, ...)` -> `__axoning_read_text(fs, path)`
     while let Some(pos) = find_outside_strings(&s, "open(") {

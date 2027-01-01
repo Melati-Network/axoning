@@ -3,6 +3,7 @@
 use axoning::agent_prompt::build_agent_prompt;
 use axoning::bench::{format_bench_human, format_bench_json, run_bench};
 use axoning::converter::convert_repo;
+use axoning::doctor::{format_doctor_human, format_doctor_json, run_doctor};
 use axoning::planner::{build_plan, format_plan_human, format_plan_json};
 use axoning::scanner::{format_audit_human, format_audit_json, resolve_source, scan_repo};
 use axoning::verifier::{format_verify_human, format_verify_json, load_or_detect_spec, verify_parity};
@@ -37,6 +38,9 @@ COMMANDS:
 
     migrate <path-or-git-url> -o <out-dir> [--spec <verify.json>] [--release-max] [--format=human|json]
         One-shot pipeline: audit -> plan -> convert -> verify.
+
+    doctor [--format=human|json]
+        Check available AXON and source-language verifier toolchains.
 
     prompt <path-or-git-url>
         Emit an AI-agent migration brief for AGY, Claude Code, and Codex.
@@ -376,6 +380,15 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        "doctor" => {
+            let rep = run_doctor();
+            if json_mode {
+                print!("{}", format_doctor_json(&rep));
+            } else {
+                print!("{}", format_doctor_human(&rep));
+            }
+            if rep.all_core_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         other => {
             eprintln!("error: unknown command `{other}`. Run `axoning --help`.");

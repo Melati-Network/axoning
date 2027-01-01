@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **`axoning`** are documented in this file.
+
+## v1.0.0 — 2027-01-01
+
+### Core Migration Engine
+- Zero-dependency repo-to-AXON migration engine (`audit`, `plan`, `convert`, `verify`, `migrate`, `prompt`, `version`).
+- Kahn topological wave planner with whole-repo fixed-point capability propagation.
+- Automatic C99 FFI bridge generation (`shims/axoning_bridge.c` + `shims/bridge.ax` + `libaxoning_bridge.so`).
+- Byte-for-byte behavioral parity verification across W^X JIT and `--release-max` native C99 binaries.
+- Cross-agent skill pack (AGY, Claude Code, Codex) and one-line installer.
+
+### Stage 1 — Hardening
+- Duplicate module stem collision-safe wave planning (`rel_path`-keyed topology).
+- String-literal-safe transpiler rewrites and `int("42")` / `int(3.9)` conversion handling.
+- 16-entry compiled POSIX regex cache in the C FFI bridge.
+- Environment variable forwarding (`env`) in `axoning.verify.json`.
+
+### Stage 2 — Go & Rust Parity + Expanded FFI Bridge
+- Multi-file Go (`samples/go_stats/`, `__axoning_go__`) and Rust (`samples/rs_cipher/`, `__axoning_rustc__`) scanning, conversion, and parity verification.
+- Rotating 8x4096B string ring in `shims/axoning_bridge.c` exposing `ax_json_get_str` and `ax_regex_find` (`extern "C" fn ... -> Str`).
+- Direct file-aware deterministic auto-repair using `AiJsonFix.file`.
+
+### Stage 3 — Java Parity, `axon.toml` Emission & Benchmarking
+- Multi-file Java scanning, class/constructor/method/static-helper transpilation, and `__axoning_javac__` verification (`samples/java_orders/`).
+- Automatic runnable `axon.toml` emission (with `[build].links`) in every converted project.
+- Parity-gated head-to-head benchmark command (`axoning bench`).
+
+### Stage 4 — Native Stdlib Lowering, `axoning doctor` & Release Automation
+- Direct lowering of Python `hashlib.sha256`, `base64.b64encode`, `json.loads`, `sys.stdin.read`, `os.environ.get`, and `s[:n]` slices to pure/native AXON v1.0 (zero FFI bridge needed).
+- 7th verified multi-file sample `samples/py_webhook/` (stdin + env + JSON + SHA-256 + Base64, `bridge=none`, `links = []`).
+- Environment diagnostic command (`axoning doctor [--format=human|json]`).
+- Expanded CI (all 7 samples `--release-max`), `CHANGELOG.md`, and tag-triggered GitHub Release workflow.

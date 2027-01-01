@@ -509,5 +509,64 @@ fn test_stage3_head_to_head_bench_parity_and_timings() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+#[test]
+fn test_stage4_migrate_and_verify_py_webhook_stdin_env_sha256_b64_no_bridge() {
+    let src = sample("py_webhook");
+    let out = std::env::temp_dir().join(format!("axoning_s4_webhook_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/py_webhook").expect("scan py_webhook");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert py_webhook");
+    assert!(cr.bridge_so.is_none(), "expected zero FFI bridge for py_webhook (uses native sha256/base64/json_get)");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let spec = load_or_detect_spec(&src, None).expect("spec py_webhook");
+    let vr_jit = verify_parity(&src, &out, &spec, false).expect("verify py_webhook jit");
+    assert_eq!(vr_jit.failed, 0, "jit parity failed: {vr_jit:?}");
+    assert_eq!(vr_jit.parity_percent, 100.0);
+
+    let vr_rm = verify_parity(&src, &out, &spec, true).expect("verify py_webhook release-max");
+    assert_eq!(vr_rm.failed, 0, "release-max parity failed: {vr_rm:?}");
+    assert_eq!(vr_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage4_axoning_doctor_human_and_json() {
+    let rep = axoning::doctor::run_doctor();
+    assert!(rep.all_core_ok, "expected axonc and gcc to be available: {rep:?}");
+    let human = axoning::doctor::format_doctor_human(&rep);
+    assert!(human.contains("axonc") && human.contains("gcc") && human.contains("status: ready"));
+    let json = axoning::doctor::format_doctor_json(&rep);
+    assert!(json.contains("\"all_core_ok\": true") && json.contains("\"python3\""));
+}
+
+#[test]
+fn test_stage4_py_webhook_emits_clean_axon_toml_zero_links() {
+    let src = sample("py_webhook");
+    let out = std::env::temp_dir().join(format!("axoning_s4_whtoml_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/py_webhook").expect("scan");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert");
+    assert!(cr.check_ok, "check failed:\n{}", cr.check_json);
+
+    let toml_text = std::fs::read_to_string(out.join("axon.toml")).expect("axon.toml");
+    assert!(toml_text.contains("links = []"), "expected empty links in axon.toml: {toml_text}");
+
+    let chk = Command::new("axonc")
+        .arg("check")
+        .current_dir(&out)
+        .output()
+        .expect("zero-flag axonc check");
+    assert!(chk.status.success(), "check failed: {}", String::from_utf8_lossy(&chk.stderr));
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+
 
 

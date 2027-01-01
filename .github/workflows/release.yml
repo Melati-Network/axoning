@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install axonc compiler
+        run: cargo install --git https://github.com/Melati-Network/axon-lang.git
+
+      - name: Run full test suite
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package release tarball & checksum
+        run: |
+          mkdir -p dist/axoning-${{ github.ref_name }}-linux-x86_64
+          cp target/release/axoning LICENSE README.md CHANGELOG.md dist/axoning-${{ github.ref_name }}-linux-x86_64/
+          tar -C dist -czf dist/axoning-${{ github.ref_name }}-linux-x86_64.tar.gz axoning-${{ github.ref_name }}-linux-x86_64
+          (cd dist && sha256sum axoning-${{ github.ref_name }}-linux-x86_64.tar.gz > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/axoning-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
