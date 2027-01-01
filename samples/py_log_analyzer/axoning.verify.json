@@ -1,0 +1,13 @@
+{
+  "orig_cmd": ["python3", "main.py"],
+  "cases": [
+    {
+      "name": "prod_error_log",
+      "args": [],
+      "stdin": "{\"service\":\"auth\",\"level\":\"ERROR\",\"msg\":\"token-expired\"}",
+      "env": {
+        "APP_ENV": "prod"
+      }
+    }
+  ]
+}

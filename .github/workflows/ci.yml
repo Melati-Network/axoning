@@ -29,13 +29,14 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Verify toolchain health & all 7 samples parity
+      - name: Verify toolchain health & all 8 samples parity
         run: |
           ./target/release/axoning doctor
-          for s in py_ledger js_inventory c_metrics go_stats rs_cipher java_orders py_webhook; do
+          for s in py_ledger js_inventory c_metrics go_stats rs_cipher java_orders py_webhook py_log_analyzer; do
             ./target/release/axoning migrate "samples/$s" -o "/tmp/ci_mig_$s" --release-max
             rm -rf "/tmp/ci_mig_$s"
           done
 
-      - name: Validate skill installer script
-        run: bash -n scripts/install-skill.sh
+      - name: Validate installer and showcase scripts
+        run: bash -n scripts/install-skill.sh scripts/install.sh scripts/run_showcase.sh
+

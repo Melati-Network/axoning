@@ -32,3 +32,10 @@ All notable changes to **`axoning`** are documented in this file.
 - 7th verified multi-file sample `samples/py_webhook/` (stdin + env + JSON + SHA-256 + Base64, `bridge=none`, `links = []`).
 - Environment diagnostic command (`axoning doctor [--format=human|json]`).
 - Expanded CI (all 7 samples `--release-max`), `CHANGELOG.md`, and tag-triggered GitHub Release workflow.
+
+### Stage 5 — Multi-OS Distribution, Installers & Measured Showcase
+- 4-target release matrix in `.github/workflows/release.yml` (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `win64`) with combined `SHA256SUMS.txt`.
+- Prebuilt binary installers (`scripts/install.sh`, `scripts/install.ps1`) and package manager manifests (`packaging/homebrew/axoning.rb`, `packaging/scoop/axoning.json`).
+- 8th verified multi-file sample `samples/py_log_analyzer/` (stdin JSON + `EnvCap` + native `sha256_hex` + `base64_encode`, zero FFI bridge, `links = []`).
+- Live showcase generator (`scripts/run_showcase.sh`) producing measured 8-sample × 2-mode parity matrix and benchmark in `docs/SHOWCASE.md`.
+

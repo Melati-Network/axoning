@@ -26,6 +26,21 @@ Rewriting an existing repository into a new language usually drops edge cases, t
 
 ### 1. Install `axonc` and `axoning`
 
+Prebuilt binary installer (Linux/macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Melati-Network/axon-lang/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install.ps1 | iex
+```
+
+Package manifests are also included under [`packaging/homebrew/axoning.rb`](./packaging/homebrew/axoning.rb) and [`packaging/scoop/axoning.json`](./packaging/scoop/axoning.json). Or build from source with Cargo:
+
 ```bash
 cargo install --git https://github.com/Melati-Network/axon-lang.git
 cargo install --git https://github.com/Melati-Network/axoning.git
@@ -51,6 +66,9 @@ axoning migrate samples/java_orders -o /tmp/migrated_java --release-max
 
 # Python webhook signer (stdin + env + JSON + SHA-256 + Base64, zero FFI bridge!)
 axoning migrate samples/py_webhook -o /tmp/migrated_webhook --release-max
+
+# Python log analyzer (multi-file stdin JSON + env + SHA-256 + Base64, zero FFI bridge!)
+axoning migrate samples/py_log_analyzer -o /tmp/migrated_log --release-max
 
 # Head-to-head parity-gated benchmark (original vs AXON JIT vs --release-max)
 axoning bench samples/py_ledger /tmp/migrated_py --iters 5
@@ -95,6 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 | --- | --- | --- |
 | [`samples/py_ledger/`](./samples/py_ledger/) | Python 3 | Multi-file imports, class → `struct` + methods, `FsReadCap`, POSIX regex via auto C FFI bridge |
 | [`samples/py_webhook/`](./samples/py_webhook/) | Python 3 | `InCap` stdin, `EnvCap`, native `json_get` + `sha256_hex` + `base64_encode` (**zero FFI bridge**) |
+| [`samples/py_log_analyzer/`](./samples/py_log_analyzer/) | Python 3 | Multi-file JSON log digest & badge encoder with `InCap`, `EnvCap`, native `sha256_hex` + `base64_encode` (**zero FFI bridge**) |
 | [`samples/js_inventory/`](./samples/js_inventory/) | Node.js | CommonJS multi-file imports, loops, string/void inference |
 | [`samples/c_metrics/`](./samples/c_metrics/) | C | Header + multi-file C, `printf`, JIT & `--release-max` parity vs `gcc` |
 | [`samples/go_stats/`](./samples/go_stats/) | Go | Multi-file package, struct + method, slice loops, JIT & `--release-max` parity vs `go build` |
@@ -105,5 +124,6 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 
 ## Documentation
 
+- **[Migration Showcase](./docs/SHOWCASE.md)** — Live measured 8-sample × 2-mode parity matrix & head-to-head benchmark (`./scripts/run_showcase.sh`).
 - **[Migration Guide](./docs/GUIDE.md)** — `axoning.verify.json` spec, hybrid C FFI bridge strategy, and AI agent loop.
 - **[Architecture](./docs/ARCHITECTURE.md)** — Scanner, Kahn topological planner, bridge generator, transpiler, and parity verifier internals.
