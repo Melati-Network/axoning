@@ -1,0 +1,390 @@
+//! Bridge to the `axonc` compiler CLI plus minimal zero-dependency JSON helpers.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct CmdOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AiJsonFix {
+    pub code: String,
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub message: String,
+    pub replace_with: Option<String>,
+}
+
+/// Locate the `axonc` compiler binary across env, PATH, sibling repos, and cargo bin.
+pub fn find_axonc() -> Result<PathBuf, String> {
+    if let Ok(env_bin) = std::env::var("AXONC_BIN") {
+        let p = PathBuf::from(&env_bin);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    if let Ok(out) = Command::new("axonc").arg("version").output() {
+        if out.status.success() {
+            return Ok(PathBuf::from("axonc"));
+        }
+    }
+
+    let mut candidates = vec![
+        PathBuf::from("../axon-lang/target/release/axonc"),
+        PathBuf::from("/home/antigravity/axon-lang/target/release/axonc"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/axonc"));
+    }
+    if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+        candidates.push(PathBuf::from(cargo_home).join("bin/axonc"));
+    }
+
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err("could not locate `axonc`. Install it with `cargo install --git https://github.com/Melati-Network/axon-lang.git` or set `AXONC_BIN`.".to_string())
+}
+
+pub fn axonc_check_json(file: &Path) -> Result<(bool, String), String> {
+    let bin = find_axonc()?;
+    let out = Command::new(bin)
+        .args(["check"])
+        .arg(file)
+        .arg("--diag=ai-json")
+        .output()
+        .map_err(|e| format!("failed to run `axonc check`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok((out.status.success(), stdout))
+}
+
+pub fn axonc_fmt_write(file: &Path) -> Result<(), String> {
+    let bin = find_axonc()?;
+    let out = Command::new(bin)
+        .args(["fmt", "-w"])
+        .arg(file)
+        .output()
+        .map_err(|e| format!("failed to run `axonc fmt`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`axonc fmt` failed on {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+pub fn axonc_run(
+    file: &Path,
+    cwd: &Path,
+    link_libs: &[PathBuf],
+    args: &[String],
+    stdin_data: Option<&str>,
+    env_vars: &[(String, String)],
+) -> Result<CmdOutput, String> {
+    let bin = find_axonc()?;
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd).arg("run").arg(file);
+    for lib in link_libs {
+        cmd.arg("--link").arg(lib);
+    }
+    if !args.is_empty() {
+        cmd.arg("--");
+        for a in args {
+            cmd.arg(a);
+        }
+    }
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    run_cmd_with_stdin(cmd, stdin_data)
+}
+
+pub fn axonc_test(path: &Path, link_libs: &[PathBuf]) -> Result<(bool, String), String> {
+    let bin = find_axonc()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("test").arg(path).arg("--diag=ai-json");
+    for lib in link_libs {
+        cmd.arg("--link").arg(lib);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `axonc test`: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+    ))
+}
+
+pub fn axonc_build_release_max(
+    file: &Path,
+    out_bin: &Path,
+    link_libs: &[PathBuf],
+) -> Result<(), String> {
+    let bin = find_axonc()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("build").arg(file).arg("-o").arg(out_bin).arg("--release-max");
+    for lib in link_libs {
+        cmd.arg("--link").arg(lib);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `axonc build --release-max`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`axonc build --release-max` failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+pub fn run_cmd_with_stdin(mut cmd: Command, stdin_data: Option<&str>) -> Result<CmdOutput, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(data.as_bytes());
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait failed: {e}"))?;
+    Ok(CmdOutput {
+        exit_code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    })
+}
+
+// ---------- Zero-dependency JSON helpers ----------
+
+pub fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn json_get_str(obj: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut search = obj;
+    while let Some(pos) = search.find(&pat) {
+        let after = search[pos + pat.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            let val = rest.trim_start();
+            if val.starts_with('"') {
+                return parse_json_string(val).map(|(s, _)| s);
+            }
+        }
+        search = &search[pos + pat.len()..];
+    }
+    None
+}
+
+pub fn json_get_usize(obj: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\"");
+    let mut search = obj;
+    while let Some(pos) = search.find(&pat) {
+        let after = search[pos + pat.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            let val = rest.trim_start();
+            let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse::<usize>().ok();
+            }
+        }
+        search = &search[pos + pat.len()..];
+    }
+    None
+}
+
+pub fn parse_json_string(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'/' => out.push('/'),
+                other => out.push(other as char),
+            }
+            i += 1;
+        } else if b == b'"' {
+            return Some((out, i + 1));
+        } else {
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+/// Split top-level JSON array items `[ { ... }, { ... } ]` cleanly.
+pub fn split_json_array_objects(arr: &str) -> Vec<String> {
+    let trimmed = arr.trim();
+    let inner = match trimmed.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let mut items = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut start: Option<usize> = None;
+    for (i, ch) in inner.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        items.push(inner[s..=i].to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+pub fn json_extract_array<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let pos = obj.find(&pat)?;
+    let after = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+    if !after.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, ch) in after.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn json_parse_string_array(arr: &str) -> Vec<String> {
+    let trimmed = arr.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = inner.trim();
+    while !rest.is_empty() {
+        if let Some((s, consumed)) = parse_json_string(rest) {
+            out.push(s);
+            rest = rest[consumed..].trim_start();
+            if let Some(r) = rest.strip_prefix(',') {
+                rest = r.trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract deterministic fixes from `axonc check --diag=ai-json`.
+pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
+    let Some(arr) = json_extract_array(json, "diagnostics") else {
+        return Vec::new();
+    };
+    let mut fixes = Vec::new();
+    for obj in split_json_array_objects(arr) {
+        let code = json_get_str(&obj, "code").unwrap_or_default();
+        let message = json_get_str(&obj, "message").unwrap_or_default();
+        let line = json_get_usize(&obj, "line").unwrap_or(0);
+        let col = json_get_usize(&obj, "col").unwrap_or(0);
+        let len = json_get_usize(&obj, "len").unwrap_or(0);
+        let replace_with = json_extract_array(&obj, "deterministic_fixes")
+            .and_then(|fa| split_json_array_objects(fa).into_iter().next())
+            .and_then(|fobj| json_get_str(&fobj, "replace_with"));
+        fixes.push(AiJsonFix {
+            code,
+            line,
+            col,
+            len,
+            message,
+            replace_with,
+        });
+    }
+    fixes
+}

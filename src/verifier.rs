@@ -1,0 +1,354 @@
+//! Behavioral / Golden Parity Verifier (`axoning verify`).
+//!
+//! Runs identical scenarios against the original application AND the converted
+//! AXON v1.0 project (W^X JIT or `--release-max` native binary), comparing
+//! `exit_code`, `stdout`, `stderr`, and listed output files byte-for-byte.
+
+use crate::axonc::{
+    axonc_build_release_max, axonc_run, json_extract_array, json_get_str, json_parse_string_array,
+    json_str, run_cmd_with_stdin, split_json_array_objects, CmdOutput,
+};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct VerifyCase {
+    pub name: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub check_files: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifySpec {
+    pub orig_cmd: Vec<String>,
+    pub cases: Vec<VerifyCase>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CaseResult {
+    pub name: String,
+    pub passed: bool,
+    pub reason: Option<String>,
+    pub orig: CmdOutput,
+    pub axon: CmdOutput,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyReport {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub parity_percent: f64,
+    pub mode: &'static str,
+    pub results: Vec<CaseResult>,
+}
+
+pub fn load_or_detect_spec(orig_dir: &Path, spec_override: Option<&Path>) -> Result<VerifySpec, String> {
+    let spec_path = match spec_override {
+        Some(p) => p.to_path_buf(),
+        None => orig_dir.join("axoning.verify.json"),
+    };
+    if spec_path.is_file() {
+        let raw = fs::read_to_string(&spec_path)
+            .map_err(|e| format!("failed to read spec `{}`: {e}", spec_path.display()))?;
+        return parse_verify_spec(&raw);
+    }
+
+    // Auto-detect common entrypoints with a default empty-args smoke test.
+    let orig_cmd = if orig_dir.join("main.py").is_file() {
+        vec!["python3".to_string(), "main.py".to_string()]
+    } else if orig_dir.join("index.js").is_file() {
+        vec!["node".to_string(), "index.js".to_string()]
+    } else if orig_dir.join("main.js").is_file() {
+        vec!["node".to_string(), "main.js".to_string()]
+    } else if orig_dir.join("main.c").is_file() {
+        let c_files: Vec<String> = fs::read_dir(orig_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension().and_then(|x| x.to_str()) == Some("c"))
+                    .then(|| p.file_name().unwrap().to_string_lossy().to_string())
+            })
+            .collect();
+        let mut cmd = vec!["__axoning_gcc__".to_string()];
+        cmd.extend(c_files);
+        cmd
+    } else {
+        return Err(format!(
+            "no `axoning.verify.json` found in `{}` and could not auto-detect entrypoint",
+            orig_dir.display()
+        ));
+    };
+
+    Ok(VerifySpec {
+        orig_cmd,
+        cases: vec![VerifyCase {
+            name: "default".to_string(),
+            args: Vec::new(),
+            stdin: None,
+            env: Vec::new(),
+            check_files: Vec::new(),
+        }],
+    })
+}
+
+fn parse_verify_spec(json: &str) -> Result<VerifySpec, String> {
+    let orig_cmd = json_extract_array(json, "orig_cmd")
+        .map(json_parse_string_array)
+        .unwrap_or_default();
+    if orig_cmd.is_empty() {
+        return Err("verify spec is missing non-empty `orig_cmd`".to_string());
+    }
+    let cases_arr = json_extract_array(json, "cases").unwrap_or("[]");
+    let mut cases = Vec::new();
+    for obj in split_json_array_objects(cases_arr) {
+        let name = json_get_str(&obj, "name").unwrap_or_else(|| format!("case_{}", cases.len() + 1));
+        let args = json_extract_array(&obj, "args")
+            .map(json_parse_string_array)
+            .unwrap_or_default();
+        let stdin = json_get_str(&obj, "stdin");
+        let check_files = json_extract_array(&obj, "check_files")
+            .map(json_parse_string_array)
+            .unwrap_or_default();
+        cases.push(VerifyCase {
+            name,
+            args,
+            stdin,
+            env: Vec::new(),
+            check_files,
+        });
+    }
+    if cases.is_empty() {
+        cases.push(VerifyCase {
+            name: "default".to_string(),
+            args: Vec::new(),
+            stdin: None,
+            env: Vec::new(),
+            check_files: Vec::new(),
+        });
+    }
+    Ok(VerifySpec { orig_cmd, cases })
+}
+
+pub fn verify_parity(
+    orig_dir: &Path,
+    axon_dir: &Path,
+    spec: &VerifySpec,
+    release_max: bool,
+) -> Result<VerifyReport, String> {
+    let main_ax = axon_dir.join("main.ax");
+    if !main_ax.is_file() {
+        return Err(format!("missing converted entrypoint `{}`", main_ax.display()));
+    }
+
+    let mut link_libs: Vec<PathBuf> = Vec::new();
+    let bridge_so = axon_dir.join("shims/libaxoning_bridge.so");
+    if bridge_so.is_file() {
+        link_libs.push(bridge_so.canonicalize().unwrap_or(bridge_so));
+    }
+
+    // Pre-compile original C app if `orig_cmd` begins with `gcc` / `__axoning_gcc__`.
+    let mut tmp_orig_bin: Option<PathBuf> = None;
+    let resolved_orig_cmd: Vec<String> = if spec.orig_cmd.first().map(|s| s.as_str()) == Some("gcc")
+        || spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_gcc__")
+    {
+        let bin_path = std::env::temp_dir().join(format!("axoning_orig_{}", std::process::id()));
+        let mut c = Command::new("gcc");
+        c.current_dir(orig_dir).arg("-O2").arg("-o").arg(&bin_path);
+        for arg in &spec.orig_cmd[1..] {
+            c.arg(arg);
+        }
+        let st = c.status().map_err(|e| format!("failed to compile original C app: {e}"))?;
+        if !st.success() {
+            return Err("failed to compile original C project for parity verification".to_string());
+        }
+        tmp_orig_bin = Some(bin_path.clone());
+        vec![bin_path.to_string_lossy().to_string()]
+    } else {
+        spec.orig_cmd.clone()
+    };
+
+    // Optionally pre-build AXON binary in `--release-max` mode.
+    let tmp_axon_bin: Option<PathBuf> = if release_max {
+        let p = std::env::temp_dir().join(format!("axoning_axon_rm_{}", std::process::id()));
+        axonc_build_release_max(&main_ax, &p, &link_libs)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let mut results = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for case in &spec.cases {
+        let mut ocmd = Command::new(&resolved_orig_cmd[0]);
+        ocmd.current_dir(orig_dir);
+        for a in &resolved_orig_cmd[1..] {
+            ocmd.arg(a);
+        }
+        for a in &case.args {
+            ocmd.arg(a);
+        }
+        for (k, v) in &case.env {
+            ocmd.env(k, v);
+        }
+        let orig_out = run_cmd_with_stdin(ocmd, case.stdin.as_deref())?;
+
+        let axon_out = if let Some(ref abin) = tmp_axon_bin {
+            let mut acmd = Command::new(abin);
+            acmd.current_dir(axon_dir);
+            if let Some(so) = link_libs.first() {
+                if let Some(dir) = so.parent() {
+                    let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                    let next = if prev.is_empty() {
+                        dir.to_string_lossy().to_string()
+                    } else {
+                        format!("{}:{prev}", dir.display())
+                    };
+                    acmd.env("LD_LIBRARY_PATH", next);
+                }
+            }
+            for a in &case.args {
+                acmd.arg(a);
+            }
+            for (k, v) in &case.env {
+                acmd.env(k, v);
+            }
+            run_cmd_with_stdin(acmd, case.stdin.as_deref())?
+        } else {
+            axonc_run(
+                &main_ax,
+                axon_dir,
+                &link_libs,
+                &case.args,
+                case.stdin.as_deref(),
+                &case.env,
+            )?
+        };
+
+        let mut ok = true;
+        let mut reason = None;
+        if orig_out.exit_code != axon_out.exit_code {
+            ok = false;
+            reason = Some(format!(
+                "exit_code mismatch: orig={} axon={}",
+                orig_out.exit_code, axon_out.exit_code
+            ));
+        } else if orig_out.stdout != axon_out.stdout {
+            ok = false;
+            reason = Some(format!(
+                "stdout mismatch:\n  orig: {:?}\n  axon: {:?}",
+                orig_out.stdout, axon_out.stdout
+            ));
+        } else if orig_out.stderr != axon_out.stderr {
+            ok = false;
+            reason = Some(format!(
+                "stderr mismatch:\n  orig: {:?}\n  axon: {:?}",
+                orig_out.stderr, axon_out.stderr
+            ));
+        } else {
+            for cf in &case.check_files {
+                let op = orig_dir.join(cf);
+                let ap = axon_dir.join(cf);
+                let ob = fs::read(&op).ok();
+                let ab = fs::read(&ap).ok();
+                if ob != ab {
+                    ok = false;
+                    reason = Some(format!("output file `{cf}` differs"));
+                    break;
+                }
+            }
+        }
+
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+        results.push(CaseResult {
+            name: case.name.clone(),
+            passed: ok,
+            reason,
+            orig: orig_out,
+            axon: axon_out,
+        });
+    }
+
+    if let Some(p) = tmp_orig_bin {
+        let _ = fs::remove_file(p);
+    }
+    if let Some(p) = tmp_axon_bin {
+        let _ = fs::remove_file(p);
+    }
+
+    let total = passed + failed;
+    let parity_percent = if total == 0 {
+        100.0
+    } else {
+        (passed as f64 / total as f64) * 100.0
+    };
+
+    Ok(VerifyReport {
+        total,
+        passed,
+        failed,
+        parity_percent,
+        mode: if release_max { "release-max" } else { "jit" },
+        results,
+    })
+}
+
+pub fn format_verify_human(report: &VerifyReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "axoning verify (mode={}):", report.mode);
+    for r in &report.results {
+        let badge = if r.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(out, "  [{badge}] {}", r.name);
+        if let Some(ref reason) = r.reason {
+            let _ = writeln!(out, "         {reason}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nparity: {:.1}% ({}/{} passed, {} failed)",
+        report.parity_percent, report.passed, report.total, report.failed
+    );
+    out
+}
+
+pub fn format_verify_json(report: &VerifyReport) -> String {
+    let items: Vec<String> = report
+        .results
+        .iter()
+        .map(|r| {
+            let reason = r
+                .reason
+                .as_deref()
+                .map(json_str)
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "    {{\"name\": {}, \"passed\": {}, \"orig_exit\": {}, \"axon_exit\": {}, \"reason\": {reason}}}",
+                json_str(&r.name),
+                if r.passed { "true" } else { "false" },
+                r.orig.exit_code,
+                r.axon.exit_code
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"status\": \"{}\",\n  \"mode\": {},\n  \"parity_percent\": {:.1},\n  \"total\": {},\n  \"passed\": {},\n  \"failed\": {},\n  \"cases\": [\n{}\n  ]\n}}\n",
+        if report.failed == 0 { "ok" } else { "error" },
+        json_str(report.mode),
+        report.parity_percent,
+        report.total,
+        report.passed,
+        report.failed,
+        items.join(",\n")
+    )
+}

@@ -1,0 +1,24 @@
+[package]
+name = "axoning"
+version = "1.0.0"
+edition = "2021"
+authors = ["AXON Contributors"]
+description = "Repo-to-AXON migration, automatic C FFI bridge generation, and behavioral parity verification engine"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "axoning"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axoning"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

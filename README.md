@@ -1,0 +1,88 @@
+# axoning
+
+**A Zero-Dependency Repo-to-AXON Migration Engine with Whole-Repo Capability Propagation, Automatic C FFI Bridges, and 100% Behavioral Parity Verification.**
+
+[![CI](https://github.com/Melati-Network/axoning/actions/workflows/ci.yml/badge.svg)](https://github.com/Melati-Network/axoning/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-0%20crates-brightgreen.svg)](./Cargo.toml)
+
+Companion tool to **[`Melati-Network/axon-lang`](https://github.com/Melati-Network/axon-lang)**.
+
+---
+
+## Why `axoning`?
+
+Rewriting an existing repository into a new language usually drops edge cases, third-party features, or subtle CLI behaviors. **`axoning`** keeps the core AXON compiler tiny and dependency-free while giving you a dedicated migration pipeline that refuses to lose features:
+
+1. **Audit (`axoning audit`)** — Scans a local directory or Git URL, detects languages (`.py`, `.js`/`.ts`, `.c`/`.h`, `.java`/`.kt`, `.go`, `.rs`), internal vs. external dependencies, required AXON capabilities (`OutCap`, `ErrCap`, `FsReadCap`, `FsCap`, `EnvCap`, `ClockCap`, `NetCap`, `FfiCap`, `SysArgs`), and missing stdlib features needing C FFI bridges.
+2. **Plan (`axoning plan`)** — Builds a **bottom-up topological wave plan** (leaf modules → entrypoint) using Kahn's sort and runs fixed-point call-graph capability propagation across the entire codebase.
+3. **Convert + Auto C FFI Bridge (`axoning convert`)** — Transpiles multi-file Python, JS/TS, C, and Java projects into clean AXON v1.0 (`import "<mod>.ax"`), auto-generates and compiles `shims/axoning_bridge.c` (`libaxoning_bridge.so` for POSIX regex, FNV-1a hash, flat JSON int extraction), runs `axonc fmt -w`, and runs `axonc check --diag=ai-json` with deterministic auto-repair.
+4. **Verify Parity (`axoning verify`)** — Executes identical scenarios on BOTH the original application and the migrated AXON project (W^X JIT or `--release-max` native binary), comparing `exit_code`, `stdout`, `stderr`, and output files byte-for-byte.
+5. **AI Agent Brief (`axoning prompt`)** — Outputs a structured migration packet for **Antigravity (AGY)**, **Claude Code**, and **OpenAI Codex** to finish complex dynamic modules wave-by-wave.
+
+---
+
+## Quick Start
+
+### 1. Install `axonc` and `axoning`
+
+```bash
+cargo install --git https://github.com/Melati-Network/axon-lang.git
+cargo install --git https://github.com/Melati-Network/axoning.git
+```
+
+### 2. Migrate & Verify a Real Multi-File Project in One Command
+
+```bash
+# Python multi-file app (class/methods, file I/O, regex -> auto C FFI bridge)
+axoning migrate samples/py_ledger -o /tmp/migrated_py
+
+# Node.js multi-file app
+axoning migrate samples/js_inventory -o /tmp/migrated_js
+
+# C multi-file app (gcc vs AXON JIT + --release-max parity)
+axoning migrate samples/c_metrics -o /tmp/migrated_c --release-max
+```
+
+---
+
+## AI Coding Agents (AGY, Claude Code, Codex) — One-Line Skill Install
+
+```bash
+# Install the `axoning` skill pack into AGY, Claude Code, Codex, and ~/.agents/skills
+curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install-skill.sh | bash
+
+# Install skill pack + `axonc` + `axoning` globally
+curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install-skill.sh | bash -s -- --with-cli
+```
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `axoning audit <path-or-git-url> [--format=human\|json]` | Scan repo, capabilities, deps, and FFI bridges |
+| `axoning plan <path-or-git-url> [--format=human\|json]` | Bottom-up topological wave plan + capability contracts |
+| `axoning convert <path-or-git-url> -o <out-dir> [--no-ffi]` | Multi-file AXON conversion + auto C FFI bridge + `axonc check` |
+| `axoning verify <orig-dir> <axon-dir> [--spec <file>] [--release-max]` | Byte-for-byte behavioral parity check |
+| `axoning migrate <path-or-git-url> -o <out-dir> [--release-max]` | One-shot `audit` → `plan` → `convert` → `verify` |
+| `axoning prompt <path-or-git-url>` | Generate AI-agent migration brief |
+| `axoning version` | Print version & dependency status |
+
+---
+
+## Included Verified Multi-File Samples
+
+| Sample | Language | Demonstrates |
+| --- | --- | --- |
+| [`samples/py_ledger/`](./samples/py_ledger/) | Python 3 | Multi-file imports, class → `struct` + methods, `FsReadCap`, POSIX regex via auto C FFI bridge |
+| [`samples/js_inventory/`](./samples/js_inventory/) | Node.js | CommonJS multi-file imports, loops, string/void inference |
+| [`samples/c_metrics/`](./samples/c_metrics/) | C | Header + multi-file C, `printf`, JIT & `--release-max` parity vs `gcc` |
+
+---
+
+## Documentation
+
+- **[Migration Guide](./docs/GUIDE.md)** — `axoning.verify.json` spec, hybrid C FFI bridge strategy, and AI agent loop.
+- **[Architecture](./docs/ARCHITECTURE.md)** — Scanner, Kahn topological planner, bridge generator, transpiler, and parity verifier internals.

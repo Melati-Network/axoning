@@ -1,0 +1,9 @@
+{
+  "orig_cmd": ["gcc", "main.c", "stats.c"],
+  "cases": [
+    {
+      "name": "default_metrics",
+      "args": []
+    }
+  ]
+}
