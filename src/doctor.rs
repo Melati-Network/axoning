@@ -31,7 +31,7 @@ fn probe(bin: &'static str, args: &[&str], role: &'static str) -> ToolStatus {
                 .to_string();
             ToolStatus {
                 name: bin,
-                available: out.status.success() || !line.is_empty(),
+                available: out.status.success(),
                 version: if line.is_empty() { "unknown".to_string() } else { line },
                 role,
             }
@@ -45,9 +45,44 @@ fn probe(bin: &'static str, args: &[&str], role: &'static str) -> ToolStatus {
     }
 }
 
+fn probe_axonc() -> ToolStatus {
+    match crate::axonc::find_axonc() {
+        Ok(path) => {
+            match Command::new(&path).arg("version").output() {
+                Ok(out) => {
+                    let line = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .chain(String::from_utf8_lossy(&out.stderr).lines())
+                        .map(|l| l.trim().to_string())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    ToolStatus {
+                        name: "axonc",
+                        available: out.status.success(),
+                        version: format!("{line} ({})", path.display()),
+                        role: "core compiler (required)",
+                    }
+                }
+                Err(_) => ToolStatus {
+                    name: "axonc",
+                    available: false,
+                    version: "missing".to_string(),
+                    role: "core compiler (required)",
+                },
+            }
+        }
+        Err(_) => ToolStatus {
+            name: "axonc",
+            available: false,
+            version: "missing".to_string(),
+            role: "core compiler (required)",
+        },
+    }
+}
+
 pub fn run_doctor() -> DoctorReport {
     let tools = vec![
-        probe("axonc", &["version"], "core compiler (required)"),
+        probe_axonc(),
         probe("gcc", &["--version"], "C99 / FFI bridge (required)"),
         probe("git", &["--version"], "repo cloning & deps"),
         probe("python3", &["--version"], "Python verifier"),

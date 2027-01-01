@@ -69,9 +69,20 @@ pub fn build_plan(audit: &RepoAudit) -> MigrationPlan {
                 if callee == "main" {
                     continue;
                 }
-                if let Some(cc) = fn_caps.get(&callee).cloned() {
+                let mut propagated: BTreeSet<String> = BTreeSet::new();
+                if let Some(cc) = fn_caps.get(&callee) {
+                    propagated.extend(cc.iter().cloned());
+                } else {
+                    let suffix = format!("__{callee}");
+                    for (cand, cc) in &fn_caps {
+                        if cand.ends_with(&suffix) {
+                            propagated.extend(cc.iter().cloned());
+                        }
+                    }
+                }
+                if !propagated.is_empty() {
                     let entry = fn_caps.entry(k.clone()).or_default();
-                    for cap in cc {
+                    for cap in propagated {
                         if cap != "SysArgs" && entry.insert(cap) {
                             changed = true;
                         }

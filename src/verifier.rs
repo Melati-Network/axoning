@@ -6,16 +6,61 @@
 
 use crate::axonc::{
     axonc_build_release_max, axonc_run, json_extract_array, json_extract_object, json_get_str,
-    json_parse_string_array, json_parse_string_map, json_str, run_cmd_with_stdin,
+    json_parse_string_array, json_parse_string_map, json_str, run_cmd_with_stdin_timeout,
     split_json_array_objects, CmdOutput,
 };
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_CASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const SAFE_SPEC_RUNNERS: &[&str] = &[
+    "python3",
+    "python",
+    "node",
+    "tsx",
+    "npx",
+    "java",
+    "go",
+    "gcc",
+    "cc",
+    "rustc",
+    "__axoning_gcc__",
+    "__axoning_go__",
+    "__axoning_rustc__",
+    "__axoning_javac__",
+];
+
+/// Require `--trust-verify-spec` when `axoning.verify.json` specifies an executable
+/// outside the known safe language-runner allowlist.
+pub fn validate_spec_trust(spec: &VerifySpec, trusted: bool) -> Result<(), String> {
+    if trusted {
+        return Ok(());
+    }
+    let Some(first) = spec.orig_cmd.first() else {
+        return Err("verify spec is missing non-empty `orig_cmd`".to_string());
+    };
+    if !SAFE_SPEC_RUNNERS.contains(&first.as_str()) {
+        return Err(format!(
+            "untrusted `orig_cmd` executable `{first}` in verify spec; re-run with `--trust-verify-spec` to allow arbitrary commands"
+        ));
+    }
+    Ok(())
+}
+
+fn is_safe_relative_check_file(cf: &str) -> bool {
+    let p = Path::new(cf);
+    if cf.is_empty() || p.is_absolute() {
+        return false;
+    }
+    p.components()
+        .all(|c| !matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
 
 #[derive(Clone, Debug)]
 pub struct VerifyCase {
@@ -69,6 +114,10 @@ pub fn load_or_detect_spec(orig_dir: &Path, spec_override: Option<&Path>) -> Res
         vec!["node".to_string(), "index.js".to_string()]
     } else if orig_dir.join("main.js").is_file() {
         vec!["node".to_string(), "main.js".to_string()]
+    } else if orig_dir.join("index.ts").is_file() {
+        vec!["node".to_string(), "--experimental-strip-types".to_string(), "index.ts".to_string()]
+    } else if orig_dir.join("main.ts").is_file() {
+        vec!["node".to_string(), "--experimental-strip-types".to_string(), "main.ts".to_string()]
     } else if orig_dir.join("main.c").is_file() {
         let c_files: Vec<String> = fs::read_dir(orig_dir)
             .map_err(|e| e.to_string())?
@@ -322,8 +371,17 @@ pub fn verify_parity(
     let prepared_orig = prepare_orig_cmd(orig_dir, spec)?;
     let resolved_orig_cmd = &prepared_orig.cmd;
 
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     // Optionally pre-build AXON binary in `--release-max` mode.
-    let tmp_axon_bin: Option<PathBuf> = if release_max {
+    let tmp_axon_guard = TempFileGuard(if release_max {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
             "axoning_axon_rm_{}_{}",
@@ -334,7 +392,8 @@ pub fn verify_parity(
         Some(p)
     } else {
         None
-    };
+    });
+    let tmp_axon_bin = &tmp_axon_guard.0;
 
     let mut results = Vec::new();
     let mut passed = 0usize;
@@ -352,7 +411,7 @@ pub fn verify_parity(
         for (k, v) in &case.env {
             ocmd.env(k, v);
         }
-        let orig_out = run_cmd_with_stdin(ocmd, case.stdin.as_deref())?;
+        let orig_out = run_cmd_with_stdin_timeout(ocmd, case.stdin.as_deref(), Some(DEFAULT_CASE_TIMEOUT))?;
 
         let axon_out = if let Some(ref abin) = tmp_axon_bin {
             let mut acmd = Command::new(abin);
@@ -374,7 +433,7 @@ pub fn verify_parity(
             for (k, v) in &case.env {
                 acmd.env(k, v);
             }
-            run_cmd_with_stdin(acmd, case.stdin.as_deref())?
+            run_cmd_with_stdin_timeout(acmd, case.stdin.as_deref(), Some(DEFAULT_CASE_TIMEOUT))?
         } else {
             axonc_run(
                 &main_ax,
@@ -408,14 +467,27 @@ pub fn verify_parity(
             ));
         } else {
             for cf in &case.check_files {
+                if !is_safe_relative_check_file(cf) {
+                    ok = false;
+                    reason = Some(format!("unsafe output file path `{cf}` rejected"));
+                    break;
+                }
                 let op = orig_dir.join(cf);
                 let ap = axon_dir.join(cf);
                 let ob = fs::read(&op).ok();
                 let ab = fs::read(&ap).ok();
-                if ob != ab {
-                    ok = false;
-                    reason = Some(format!("output file `{cf}` differs"));
-                    break;
+                match (ob, ab) {
+                    (None, None) => {
+                        ok = false;
+                        reason = Some(format!("expected output file `{cf}` was not produced"));
+                        break;
+                    }
+                    (a, b) if a != b => {
+                        ok = false;
+                        reason = Some(format!("output file `{cf}` differs"));
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -435,9 +507,7 @@ pub fn verify_parity(
     }
 
     drop(prepared_orig);
-    if let Some(p) = tmp_axon_bin {
-        let _ = fs::remove_file(p);
-    }
+    drop(tmp_axon_guard);
 
     let total = passed + failed;
     let parity_percent = if total == 0 {

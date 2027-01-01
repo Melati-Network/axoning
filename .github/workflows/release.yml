@@ -79,7 +79,7 @@ jobs:
           merge-multiple: true
       - name: Build combined SHA256SUMS.txt
         run: |
-          cat artifacts/*.sha256 | sort -k2 > artifacts/SHA256SUMS.txt
+          cat artifacts/*.sha256 | tr -d '\r' | sort -k2 > artifacts/SHA256SUMS.txt
           rm -f artifacts/*.sha256
       - uses: softprops/action-gh-release@v2
         with:

@@ -2,7 +2,7 @@
 //! with whole-repo capability propagation, automatic C FFI bridge wiring,
 //! deterministic `ai-json` auto-repair, and canonical formatting.
 
-use crate::axonc::{axonc_check_json, axonc_fmt_write, json_str, parse_ai_json_fixes};
+use crate::axonc::{axonc_check_fix, axonc_check_json, axonc_fmt_write, json_str, parse_ai_json_fixes};
 use crate::ffi_bridge::generate_and_build_bridge;
 use crate::planner::MigrationPlan;
 use crate::scanner::{FileAudit, RepoAudit, SourceLang};
@@ -184,12 +184,16 @@ pub fn convert_repo(
         let _ = axonc_fmt_write(gf);
     }
 
-    // Verify with `axonc check --diag=ai-json` and run up to 3 deterministic repair rounds.
+    // Verify with `axonc check --fix --diag=ai-json` and run up to 3 deterministic repair rounds.
     let mut check_ok = false;
     let mut check_json = String::new();
     let mut repair_rounds = 0usize;
     for round in 0..4 {
-        let (ok, json) = axonc_check_json(&main_file)?;
+        let (ok, json) = if round == 0 {
+            axonc_check_fix(&main_file)?
+        } else {
+            axonc_check_json(&main_file)?
+        };
         check_ok = ok;
         check_json = json;
         if check_ok || round == 3 {
@@ -244,7 +248,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn order_caps(cset: &BTreeSet<String>) -> Vec<String> {
-    let order = ["OutCap", "ErrCap", "FsCap", "FsReadCap", "EnvCap", "ClockCap", "FfiCap"];
+    let order = [
+        "OutCap", "ErrCap", "InCap", "FsCap", "FsReadCap", "EnvCap", "ClockCap", "NetCap", "FfiCap",
+    ];
     let mut out = Vec::new();
     for c in order {
         if cset.contains(c) {
@@ -349,7 +355,7 @@ fn build_imports_header(
     include_bridge: bool,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "// Migrated by axoning v1.0 from {} ({})", fa.rel_path, fa.lang.name());
+    let _ = writeln!(out, "// Migrated by axoning v2.0 from {} ({})", fa.rel_path, fa.lang.name());
     if include_bridge {
         let bridge_rel = relative_ax_import(cur_out_file, "shims/bridge.ax");
         let _ = writeln!(out, "import \"{bridge_rel}\"");
@@ -3032,36 +3038,42 @@ fn rewrite_unary_call_to_method(input: &str, call_pfx: &str, method_sfx: &str) -
 
 fn replace_word(s: &str, word: &str, repl: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_str = false;
+    let mut in_str: Option<u8> = None;
     let mut esc = false;
     let bytes = s.as_bytes();
     let wb = word.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            out.push(b as char);
+        if let Some(q) = in_str {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
             if esc {
                 esc = false;
             } else if b == b'\\' {
                 esc = true;
-            } else if b == b'"' {
-                in_str = false;
+            } else if b == q {
+                in_str = None;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            out.push(b as char);
             i += 1;
             continue;
         }
         if bytes[i..].starts_with(wb) {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_ok = i == 0 || {
+                let prev_ch = s[..i].chars().next_back().unwrap();
+                !(prev_ch.is_alphanumeric() || prev_ch == '_')
+            };
             let next_i = i + wb.len();
-            let next_ok = next_i >= bytes.len()
-                || !(bytes[next_i].is_ascii_alphanumeric() || bytes[next_i] == b'_');
+            let next_ok = next_i >= bytes.len() || {
+                let next_ch = s[next_i..].chars().next().unwrap();
+                !(next_ch.is_alphanumeric() || next_ch == '_')
+            };
             if prev_ok && next_ok {
                 out.push_str(repl);
                 i = next_i;

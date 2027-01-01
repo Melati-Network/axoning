@@ -634,3 +634,85 @@ fn test_stage6_migrate_and_verify_ts_budget_jit_and_release_max() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+#[test]
+fn test_v2_hardening_and_honest_lang_detection() {
+    use axoning::axonc::{parse_ai_json_fixes, parse_json_string};
+    use axoning::scanner::SourceLang;
+    use axoning::verifier::{validate_spec_trust, verify_parity, VerifyCase, VerifySpec};
+
+    // 1. Nested span extraction from ai-json.
+    let ai_json = r#"{"status":"error","diagnostics":[{"code":"E_CAP_DENIED","file":"a.ax","span":{"line":6,"col":5,"len":7},"message":"bad","deterministic_fixes":[{"action":"use_capability","replace_with":"out.println(...)"}]}]}"#;
+    let fixes = parse_ai_json_fixes(ai_json);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].line, 6);
+    assert_eq!(fixes[0].col, 5);
+    assert_eq!(fixes[0].len, 7);
+    assert_eq!(fixes[0].replace_with.as_deref(), Some("out.println(...)"));
+
+    // 2. UTF-16 surrogate pair decoding.
+    let (decoded, _) = parse_json_string("\"hi \\uD83D\\uDE00\"").expect("surrogate decode");
+    assert_eq!(decoded, "hi 😀");
+
+    // 3. No false Kotlin claim.
+    assert!(SourceLang::from_path(std::path::Path::new("Main.kt")).is_none());
+    assert_eq!(
+        SourceLang::from_path(std::path::Path::new("Main.java")).map(|l| l.name()),
+        Some("Java")
+    );
+
+    // 4. Spec trust guard rejects untrusted orig_cmd unless explicitly trusted.
+    let untrusted = VerifySpec {
+        orig_cmd: vec!["/bin/sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+        cases: vec![],
+    };
+    assert!(validate_spec_trust(&untrusted, false).is_err());
+    assert!(validate_spec_trust(&untrusted, true).is_ok());
+
+    let safe = VerifySpec {
+        orig_cmd: vec!["python3".to_string(), "main.py".to_string()],
+        cases: vec![],
+    };
+    assert!(validate_spec_trust(&safe, false).is_ok());
+
+    // 5. Missing check_files (None, None) must fail, and path traversal must be rejected.
+    let stamp = std::process::id();
+    let orig = std::env::temp_dir().join(format!("axoning_v2_orig_{stamp}"));
+    let axon_d = std::env::temp_dir().join(format!("axoning_v2_axon_{stamp}"));
+    let _ = std::fs::remove_dir_all(&orig);
+    let _ = std::fs::remove_dir_all(&axon_d);
+    std::fs::create_dir_all(&orig).unwrap();
+    std::fs::create_dir_all(&axon_d).unwrap();
+    std::fs::write(orig.join("main.py"), "print('ok')\n").unwrap();
+    std::fs::write(
+        axon_d.join("main.ax"),
+        "pub fn main(sys: SysCaps) -> Int {\n    sys.out.println(\"ok\")\n    return 0\n}\n",
+    )
+    .unwrap();
+    let spec_missing = VerifySpec {
+        orig_cmd: vec!["python3".to_string(), "main.py".to_string()],
+        cases: vec![
+            VerifyCase {
+                name: "missing_file".to_string(),
+                args: vec![],
+                stdin: None,
+                env: vec![],
+                check_files: vec!["never_created.txt".to_string()],
+            },
+            VerifyCase {
+                name: "traversal".to_string(),
+                args: vec![],
+                stdin: None,
+                env: vec![],
+                check_files: vec!["../escape.txt".to_string()],
+            },
+        ],
+    };
+    let rep = verify_parity(&orig, &axon_d, &spec_missing, false).expect("verify runs");
+    assert_eq!(rep.failed, 2);
+    assert!(rep.results[0].reason.as_deref().unwrap_or("").contains("not produced"));
+    assert!(rep.results[1].reason.as_deref().unwrap_or("").contains("unsafe output file path"));
+    let _ = std::fs::remove_dir_all(&orig);
+    let _ = std::fs::remove_dir_all(&axon_d);
+}
+
+

@@ -2,6 +2,17 @@
 
 All notable changes to **`axoning`** are documented in this file.
 
+## v2.0.0 — 2027-01-01
+
+### Hardening, Security & Honest v2.0 Alignment
+- **Honest Language Support:** Removed false Kotlin (`.kt`) claims from `scanner.rs`, `README.md`, and docs (`Java` matches `.java` only).
+- **Compiler Bridge & JSON (`src/axonc.rs`):** Added `~/.local/bin/axonc` discovery, `axonc_check_fix` (`--fix --diag=ai-json`), nested `"span"` parsing in `parse_ai_json_fixes`, UTF-16 surrogate pair decoding, threaded stdin writer (fixes large-stdin deadlocks), and process timeout support.
+- **Scanner, Planner & Converter:** Expanded `InCap`/`NetCap` detection, propagated capabilities across `Owner__method` calls, added `InCap`/`NetCap` to `order_caps`, wired `axonc check --fix` in repair loop, and made `replace_word` UTF-8 safe & single-quote aware.
+- **Thread-Safe C99 FFI Bridge (`src/ffi_bridge.rs`):** Mutex-guarded regex caches, `__thread` rotating string buffer ring, and strict `-std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread` compilation.
+- **Verifier Safety (`src/verifier.rs`):** Added `--trust-verify-spec` allowlist guard, 30s per-case execution timeout, RAII cleanup for temp binaries, path traversal rejection on `check_files`, failure on missing `(None, None)` output files, and Node 22 `.ts` auto-detection.
+- **Doctor & Distribution:** `axoning doctor` now uses `find_axonc()` and checks exit status strictly; POSIX `/bin/sh` + SHA-256 `install.sh`, SHA-256 `install.ps1` with `--tag` fallback, and CRLF-safe `SHA256SUMS.txt` in `release.yml`.
+- **Verified:** 20/20 `cargo test` (0 warnings).
+
 ## v1.1.0 — 2027-01-01
 
 ### Ecosystem Distribution & Satellite Repos

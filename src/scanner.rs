@@ -25,7 +25,7 @@ impl SourceLang {
                 Some(Self::JsTs)
             }
             Some("c") | Some("h") => Some(Self::C),
-            Some("java") | Some("kt") => Some(Self::Java),
+            Some("java") => Some(Self::Java),
             Some("go") => Some(Self::Go),
             Some("rs") => Some(Self::Rust),
             _ => None,
@@ -37,7 +37,7 @@ impl SourceLang {
             Self::Python => "Python",
             Self::JsTs => "JavaScript/TypeScript",
             Self::C => "C",
-            Self::Java => "Java/Kotlin",
+            Self::Java => "Java",
             Self::Go => "Go",
             Self::Rust => "Rust",
         }
@@ -789,6 +789,10 @@ fn detect_effects_and_bridges(
         || line.contains("bufio.NewScanner(os.Stdin)")
         || line.contains("sys.stdin.read(")
         || line.contains("sys.stdin.readline(")
+        || line.contains("input(")
+        || line.contains("scanf(")
+        || line.contains("read_line(")
+        || line.contains("Scanner(System.in)")
     {
         caps.insert("InCap".to_string());
     }
@@ -808,7 +812,16 @@ fn detect_effects_and_bridges(
     {
         caps.insert("SysArgs".to_string());
     }
-    if line.contains("fetch(") || line.contains("requests.") || line.contains("http.") || line.contains("socket(") || line.contains("curl") {
+    if line.contains("fetch(")
+        || line.contains("requests.")
+        || line.contains("http.")
+        || line.contains("urllib")
+        || line.contains("net/http")
+        || line.contains("TcpStream")
+        || line.contains("HttpURLConnection")
+        || line.contains("socket(")
+        || line.contains("curl")
+    {
         caps.insert("NetCap".to_string());
         bridges.insert("http_net".to_string());
     }

@@ -41,7 +41,9 @@ pub fn find_axonc() -> Result<PathBuf, String> {
         PathBuf::from("/opt/cargo/bin/axonc"),
     ];
     if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".cargo/bin/axonc"));
+        let hp = PathBuf::from(home);
+        candidates.push(hp.join(".local/bin/axonc"));
+        candidates.push(hp.join(".cargo/bin/axonc"));
     }
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
         candidates.push(PathBuf::from(cargo_home).join("bin/axonc"));
@@ -63,6 +65,18 @@ pub fn axonc_check_json(file: &Path) -> Result<(bool, String), String> {
         .arg("--diag=ai-json")
         .output()
         .map_err(|e| format!("failed to run `axonc check`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok((out.status.success(), stdout))
+}
+
+pub fn axonc_check_fix(file: &Path) -> Result<(bool, String), String> {
+    let bin = find_axonc()?;
+    let out = Command::new(bin)
+        .args(["check"])
+        .arg(file)
+        .args(["--fix", "--diag=ai-json"])
+        .output()
+        .map_err(|e| format!("failed to run `axonc check --fix`: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     Ok((out.status.success(), stdout))
 }
@@ -150,27 +164,87 @@ pub fn axonc_build_release_max(
     Ok(())
 }
 
-pub fn run_cmd_with_stdin(mut cmd: Command, stdin_data: Option<&str>) -> Result<CmdOutput, String> {
-    use std::io::Write;
+pub fn run_cmd_with_stdin(cmd: Command, stdin_data: Option<&str>) -> Result<CmdOutput, String> {
+    run_cmd_with_stdin_timeout(cmd, stdin_data, None)
+}
+
+pub fn run_cmd_with_stdin_timeout(
+    mut cmd: Command,
+    stdin_data: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<CmdOutput, String> {
+    use std::io::{Read, Write};
     use std::process::Stdio;
+    use std::time::Instant;
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-    if let Some(data) = stdin_data {
-        if let Some(mut si) = child.stdin.take() {
-            let _ = si.write_all(data.as_bytes());
+
+    let stdin_handle = if let Some(data) = stdin_data {
+        let owned = data.as_bytes().to_vec();
+        child.stdin.take().map(|mut si| {
+            std::thread::spawn(move || {
+                let _ = si.write_all(&owned);
+            })
+        })
+    } else {
+        None
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
         }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = if let Some(limit) = timeout {
+        loop {
+            match child.try_wait().map_err(|e| format!("wait failed: {e}"))? {
+                Some(st) => break st,
+                None => {
+                    if start.elapsed() >= limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_thread.join();
+                        let _ = err_thread.join();
+                        if let Some(h) = stdin_handle {
+                            let _ = h.join();
+                        }
+                        return Err(format!("command timed out after {}s", limit.as_secs()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    } else {
+        child.wait().map_err(|e| format!("wait failed: {e}"))?
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait failed: {e}"))?;
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let stderr_bytes = err_thread.join().unwrap_or_default();
+
     Ok(CmdOutput {
-        exit_code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
     })
 }
 
@@ -288,12 +362,31 @@ pub fn parse_json_string(s: &str) -> Option<(String, usize)> {
                 b'f' => out.push('\x0c'),
                 b'u' if i + 4 < bytes.len() => {
                     let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
-                    if let Ok(code) = u32::from_str_radix(hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
+                    if let Ok(code) = u16::from_str_radix(hex, 16) {
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && i + 6 < bytes.len()
+                            && bytes[i + 1] == b'\\'
+                            && bytes[i + 2] == b'u'
+                        {
+                            let lo_hex = std::str::from_utf8(&bytes[i + 3..i + 7]).ok()?;
+                            if let Ok(lo) = u16::from_str_radix(lo_hex, 16) {
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10)
+                                            | (lo as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    }
+                                    i += 6;
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(code as u32) {
                             out.push(ch);
                         }
+                    } else {
+                        i += 4;
                     }
-                    i += 4;
                 }
                 other => out.push(other as char),
             }
@@ -460,9 +553,16 @@ pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
         let code = json_get_str(&obj, "code").unwrap_or_default();
         let file = json_get_str(&obj, "file");
         let message = json_get_str(&obj, "message").unwrap_or_default();
-        let line = json_get_usize(&obj, "line").unwrap_or(0);
-        let col = json_get_usize(&obj, "col").unwrap_or(0);
-        let len = json_get_usize(&obj, "len").unwrap_or(0);
+        let span_obj = json_extract_object(&obj, "span").unwrap_or(obj.as_str());
+        let line = json_get_usize(span_obj, "line")
+            .or_else(|| json_get_usize(&obj, "line"))
+            .unwrap_or(0);
+        let col = json_get_usize(span_obj, "col")
+            .or_else(|| json_get_usize(&obj, "col"))
+            .unwrap_or(0);
+        let len = json_get_usize(span_obj, "len")
+            .or_else(|| json_get_usize(&obj, "len"))
+            .unwrap_or(0);
         let replace_with = json_extract_array(&obj, "deterministic_fixes")
             .and_then(|fa| split_json_array_objects(fa).into_iter().next())
             .and_then(|fobj| json_get_str(&fobj, "replace_with"));
