@@ -116,3 +116,187 @@ fn test_skill_installer_isolated_home() {
     }
     let _ = std::fs::remove_dir_all(&fake_home);
 }
+
+#[test]
+fn test_stage1_duplicate_module_stems_no_hang_no_overwrite() {
+    let stamp = std::process::id();
+    let src = std::env::temp_dir().join(format!("axoning_s1_dupstems_{stamp}"));
+    let out = std::env::temp_dir().join(format!("axoning_s1_dupstems_out_{stamp}"));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(src.join("api")).unwrap();
+    std::fs::create_dir_all(src.join("db")).unwrap();
+
+    std::fs::write(
+        src.join("api/utils.py"),
+        "def tag(x: int) -> int:\n    return x + 10\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("db/utils.py"),
+        "def double_val(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.py"),
+        "from api.utils import tag\nfrom db.utils import double_val\n\ndef main() -> None:\n    print(tag(double_val(5)))\n\nif __name__ == \"__main__\":\n    main()\n",
+    )
+    .unwrap();
+
+    let audit = scan_repo(&src, "dupstems").expect("scan");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, false).expect("convert without hanging");
+
+    assert!(out.join("api/utils.ax").is_file(), "missing api/utils.ax");
+    assert!(out.join("db/utils.ax").is_file(), "missing db/utils.ax");
+    let manifest = std::fs::read_to_string(out.join("axoning.manifest.json")).unwrap();
+    assert!(manifest.contains("api/utils.ax"), "manifest missing relative api/utils.ax: {manifest}");
+    assert!(manifest.contains("db/utils.ax"), "manifest missing relative db/utils.ax: {manifest}");
+    assert!(cr.generated_files.len() >= 3);
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage1_string_safe_rewrites_and_int_cast() {
+    let stamp = std::process::id();
+    let src = std::env::temp_dir().join(format!("axoning_s1_strsafe_{stamp}"));
+    let out = std::env::temp_dir().join(format!("axoning_s1_strsafe_out_{stamp}"));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&src).unwrap();
+
+    // Python file with literal strings containing patterns that must NOT be rewritten,
+    // plus both `int("42")` and `int(3.9)`.
+    std::fs::write(
+        src.join("main.py"),
+        concat!(
+            "def main() -> None:\n",
+            "    s1 = \"a === b\"\n",
+            "    s2 = \"x.length\"\n",
+            "    s3 = \".strip()\"\n",
+            "    n1 = int(\"42\")\n",
+            "    n2 = int(3.9)\n",
+            "    print(s1)\n",
+            "    print(s2)\n",
+            "    print(s3)\n",
+            "    print(n1 + n2)\n",
+            "\n",
+            "if __name__ == \"__main__\":\n",
+            "    main()\n",
+        ),
+    )
+    .unwrap();
+
+    let audit = scan_repo(&src, "strsafe").expect("scan");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, false).expect("convert");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let ax_src = std::fs::read_to_string(&cr.main_file).unwrap();
+    assert!(ax_src.contains("\"a === b\""), "string literal corrupted: {ax_src}");
+    assert!(ax_src.contains("\"x.length\""), "string literal corrupted: {ax_src}");
+    assert!(ax_src.contains("\".strip()\""), "string literal corrupted: {ax_src}");
+
+    let spec = load_or_detect_spec(&src, None).expect("spec");
+    let vr = verify_parity(&src, &out, &spec, false).expect("verify jit");
+    assert_eq!(vr.failed, 0, "parity failed: {vr:?}");
+    assert_eq!(vr.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage1_verify_spec_env_and_cached_regex() {
+    let stamp = std::process::id();
+    let src = std::env::temp_dir().join(format!("axoning_s1_env_{stamp}"));
+    let out = std::env::temp_dir().join(format!("axoning_s1_env_out_{stamp}"));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&src).unwrap();
+
+    // Test env forwarding in axoning.verify.json using a Python script and verify regex bridge caching.
+    std::fs::write(
+        src.join("main.py"),
+        concat!(
+            "import os\n",
+            "import re\n",
+            "\n",
+            "def main() -> None:\n",
+            "    g = os.environ.get(\"GREETING\", \"MISSING\")\n",
+            "    hits = 0\n",
+            "    for i in range(5):\n",
+            "        if re.search(r\"^[A-Z]+$\", g):\n",
+            "            hits += 1\n",
+            "    print(g + \":\" + str(hits))\n",
+            "\n",
+            "if __name__ == \"__main__\":\n",
+            "    main()\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("axoning.verify.json"),
+        concat!(
+            "{\n",
+            "  \"orig_cmd\": [\"python3\", \"main.py\"],\n",
+            "  \"cases\": [{\"name\": \"env_greeting\", \"args\": [], \"env\": {\"GREETING\": \"AXON\"}}]\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let spec = load_or_detect_spec(&src, None).expect("spec with env");
+    assert!(
+        spec.cases[0]
+            .env
+            .iter()
+            .any(|(k, v)| k == "GREETING" && v == "AXON"),
+        "expected GREETING=AXON in case.env, got {:?}",
+        spec.cases[0].env
+    );
+
+    // Verify FFI bridge regex cache compiles and handles repeated regex calls via py_ledger sample.
+    let ledger_src = sample("py_ledger");
+    let ledger_out = std::env::temp_dir().join(format!("axoning_s1_ledger_{stamp}"));
+    let _ = std::fs::remove_dir_all(&ledger_out);
+    let l_audit = scan_repo(&ledger_src, "samples/py_ledger").expect("scan ledger");
+    let l_plan = build_plan(&l_audit);
+    let l_cr = convert_repo(&l_audit, &l_plan, &ledger_out, true).expect("convert ledger");
+    assert!(l_cr.check_ok, "ledger check failed: {}", l_cr.check_json);
+    let bridge_c = std::fs::read_to_string(ledger_out.join("shims/axoning_bridge.c")).unwrap();
+    assert!(bridge_c.contains("g_re_cache"), "expected compiled regex cache in bridge.c");
+    let l_spec = load_or_detect_spec(&ledger_src, None).expect("ledger spec");
+    let l_vr = verify_parity(&ledger_src, &ledger_out, &l_spec, false).expect("verify ledger");
+    assert_eq!(l_vr.failed, 0, "ledger parity failed: {l_vr:?}");
+
+    // Verify env forwarding end-to-end through verify_parity on both JIT and --release-max.
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        out.join("main.ax"),
+        concat!(
+            "pub fn main(sys: SysCaps) -> Int {\n",
+            "    let g = match sys.env.get(\"GREETING\") {\n",
+            "        Some(v) => v,\n",
+            "        None => \"MISSING\",\n",
+            "    }\n",
+            "    sys.out.println(g + \":5\")\n",
+            "    return 0\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let vr_env_jit = verify_parity(&src, &out, &spec, false).expect("verify env jit");
+    assert_eq!(vr_env_jit.failed, 0, "env jit parity failed: {vr_env_jit:?}");
+    assert_eq!(vr_env_jit.parity_percent, 100.0);
+    let vr_env_rm = verify_parity(&src, &out, &spec, true).expect("verify env release-max");
+    assert_eq!(vr_env_rm.failed, 0, "env release-max parity failed: {vr_env_rm:?}");
+    assert_eq!(vr_env_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&ledger_out);
+}
+

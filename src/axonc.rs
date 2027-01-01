@@ -37,7 +37,7 @@ pub fn find_axonc() -> Result<PathBuf, String> {
 
     let mut candidates = vec![
         PathBuf::from("../axon-lang/target/release/axonc"),
-        PathBuf::from("/home/antigravity/axon-lang/target/release/axonc"),
+        PathBuf::from("/opt/cargo/bin/axonc"),
     ];
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(PathBuf::from(home).join(".cargo/bin/axonc"));
@@ -193,37 +193,76 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
-pub fn json_get_str(obj: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let mut search = obj;
-    while let Some(pos) = search.find(&pat) {
-        let after = search[pos + pat.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix(':') {
-            let val = rest.trim_start();
-            if val.starts_with('"') {
-                return parse_json_string(val).map(|(s, _)| s);
-            }
+/// Find the slice immediately after `:` for a top-level key inside a JSON object,
+/// skipping string literals and nested objects/arrays so keys inside values never match.
+fn find_top_level_key_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let trimmed = obj.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 0i32;
+    let mut expect_key = true;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        search = &search[pos + pat.len()..];
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
+        if depth == 0 && b == b'}' {
+            break;
+        }
+        if b == b'"' {
+            let (s, consumed) = parse_json_string(&trimmed[i..])?;
+            i += consumed;
+            if depth == 0 && expect_key {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if s == key {
+                        return Some(&trimmed[i..]);
+                    }
+                    expect_key = false;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => expect_key = true,
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
 
-pub fn json_get_usize(obj: &str, key: &str) -> Option<usize> {
-    let pat = format!("\"{key}\"");
-    let mut search = obj;
-    while let Some(pos) = search.find(&pat) {
-        let after = search[pos + pat.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix(':') {
-            let val = rest.trim_start();
-            let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                return digits.parse::<usize>().ok();
-            }
-        }
-        search = &search[pos + pat.len()..];
+pub fn json_get_str(obj: &str, key: &str) -> Option<String> {
+    let val = find_top_level_key_value(obj, key)?;
+    if val.starts_with('"') {
+        parse_json_string(val).map(|(s, _)| s)
+    } else {
+        None
     }
-    None
+}
+
+pub fn json_get_usize(obj: &str, key: &str) -> Option<usize> {
+    let val = find_top_level_key_value(obj, key)?;
+    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        digits.parse::<usize>().ok()
+    } else {
+        None
+    }
 }
 
 pub fn parse_json_string(s: &str) -> Option<(String, usize)> {
@@ -244,6 +283,17 @@ pub fn parse_json_string(s: &str) -> Option<(String, usize)> {
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'u' if i + 4 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    i += 4;
+                }
                 other => out.push(other as char),
             }
             i += 1;
@@ -303,11 +353,8 @@ pub fn split_json_array_objects(arr: &str) -> Vec<String> {
     items
 }
 
-pub fn json_extract_array<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let pos = obj.find(&pat)?;
-    let after = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
-    if !after.starts_with('[') {
+fn extract_balanced<'a>(after: &'a str, open: char, close: char) -> Option<&'a str> {
+    if !after.starts_with(open) {
         return None;
     }
     let mut depth = 0i32;
@@ -326,8 +373,8 @@ pub fn json_extract_array<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
         }
         match ch {
             '"' => in_str = true,
-            '[' => depth += 1,
-            ']' => {
+            c if c == open => depth += 1,
+            c if c == close => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(&after[..=i]);
@@ -337,6 +384,46 @@ pub fn json_extract_array<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+pub fn json_extract_array<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let after = find_top_level_key_value(obj, key)?;
+    extract_balanced(after, '[', ']')
+}
+
+pub fn json_extract_object<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let after = find_top_level_key_value(obj, key)?;
+    extract_balanced(after, '{', '}')
+}
+
+pub fn json_parse_string_map(obj: &str) -> Vec<(String, String)> {
+    let trimmed = obj.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = inner.trim();
+    while !rest.is_empty() {
+        let Some((k, ck)) = parse_json_string(rest) else {
+            break;
+        };
+        rest = rest[ck..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            break;
+        };
+        rest = after_colon.trim_start();
+        let Some((v, cv)) = parse_json_string(rest) else {
+            break;
+        };
+        out.push((k, v));
+        rest = rest[cv..].trim_start();
+        if let Some(r) = rest.strip_prefix(',') {
+            rest = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 pub fn json_parse_string_array(arr: &str) -> Vec<String> {

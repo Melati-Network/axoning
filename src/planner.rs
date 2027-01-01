@@ -82,25 +82,42 @@ pub fn build_plan(audit: &RepoAudit) -> MigrationPlan {
     }
 
     // Topological wave assignment over non-header, non-test convertible files.
+    // Key strictly on unique `rel_path` so duplicate stems (e.g., `api/utils.py`
+    // and `db/utils.py`) never collide or cause an infinite loop.
     let active_files: Vec<_> = audit
         .files
         .iter()
         .filter(|f| !f.is_header && !f.is_test)
         .collect();
-    let active_mods: BTreeSet<String> = active_files
-        .iter()
-        .map(|f| f.module_name.clone())
-        .collect();
+    let mut mod_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mod_to_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &active_files {
+        *mod_counts.entry(f.module_name.clone()).or_default() += 1;
+        mod_to_paths
+            .entry(f.module_name.clone())
+            .or_default()
+            .push(f.rel_path.clone());
+    }
 
     let mut remaining: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for f in &active_files {
-        let deps: BTreeSet<String> = f
-            .internal_imports
-            .iter()
-            .filter(|m| active_mods.contains(*m) && *m != &f.module_name)
-            .cloned()
-            .collect();
-        remaining.insert(f.module_name.clone(), deps);
+        let f_dir = f.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let mut deps = BTreeSet::new();
+        for imp in &f.internal_imports {
+            if let Some(cands) = mod_to_paths.get(imp) {
+                // Prefer same directory when multiple files share the same stem.
+                let chosen = cands
+                    .iter()
+                    .find(|p| p.rsplit_once('/').map(|(d, _)| d).unwrap_or("") == f_dir)
+                    .or_else(|| cands.first());
+                if let Some(target_rel) = chosen {
+                    if target_rel != &f.rel_path {
+                        deps.insert(target_rel.clone());
+                    }
+                }
+            }
+        }
+        remaining.insert(f.rel_path.clone(), deps);
     }
 
     let mut assigned_wave: BTreeMap<String, usize> = BTreeMap::new();
@@ -108,38 +125,46 @@ pub fn build_plan(audit: &RepoAudit) -> MigrationPlan {
     while assigned_wave.len() < active_files.len() {
         let mut ready: Vec<String> = remaining
             .iter()
-            .filter(|(m, deps)| {
-                !assigned_wave.contains_key(*m)
+            .filter(|(rel, deps)| {
+                !assigned_wave.contains_key(*rel)
                     && deps.iter().all(|d| assigned_wave.contains_key(d))
             })
-            .map(|(m, _)| m.clone())
+            .map(|(rel, _)| rel.clone())
             .collect();
         if ready.is_empty() {
-            // Cycle fallback: pick lexicographically first unassigned module.
-            if let Some(m) = remaining
+            // Cycle fallback: pick lexicographically first unassigned file.
+            if let Some(rel) = remaining
                 .keys()
-                .find(|m| !assigned_wave.contains_key(*m))
+                .find(|rel| !assigned_wave.contains_key(*rel))
                 .cloned()
             {
-                ready.push(m);
+                ready.push(rel);
+            } else {
+                break;
             }
         }
-        for m in ready {
-            assigned_wave.insert(m, wave);
+        for rel in ready {
+            assigned_wave.insert(rel, wave);
         }
         wave += 1;
     }
 
     let mut steps = Vec::new();
     for f in active_files {
-        let w = *assigned_wave.get(&f.module_name).unwrap_or(&0);
+        let w = *assigned_wave.get(&f.rel_path).unwrap_or(&0);
+        let collides = mod_counts.get(&f.module_name).copied().unwrap_or(0) > 1;
         let out_axon_file = if f.is_entrypoint {
             "main.ax".to_string()
+        } else if collides {
+            match f.rel_path.rsplit_once('.') {
+                Some((stem, _)) => format!("{stem}.ax"),
+                None => format!("{}.ax", f.rel_path),
+            }
         } else {
             format!("{}.ax", f.module_name)
         };
         let depends_on: Vec<String> = remaining
-            .get(&f.module_name)
+            .get(&f.rel_path)
             .map(|d| d.iter().cloned().collect())
             .unwrap_or_default();
         let capabilities: Vec<String> = f.capabilities.iter().cloned().collect();

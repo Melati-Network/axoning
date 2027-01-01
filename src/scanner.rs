@@ -115,7 +115,13 @@ pub fn resolve_source(path_or_url: &str) -> Result<(PathBuf, bool), String> {
             .rev()
             .take(12)
             .collect();
-        let dest = std::env::temp_dir().join(format!("axoning_clone_{slug}_{}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dest = std::env::temp_dir().join(format!(
+            "axoning_clone_{slug}_{}_{}",
+            std::process::id(),
+            seq
+        ));
         let _ = fs::remove_dir_all(&dest);
         let status = Command::new("git")
             .args(["clone", "--depth", "1", path_or_url])

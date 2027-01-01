@@ -28,6 +28,7 @@ struct FnCtx {
     seen_vars: BTreeSet<String>,
     uses_fs_helper: bool,
     uses_regex_helper: bool,
+    uses_parse_int_helper: bool,
     known_structs: BTreeSet<String>,
 }
 
@@ -50,10 +51,14 @@ pub fn convert_repo(
         None
     };
 
-    // Map each module_name -> output `.ax` filename.
+    // Map each `rel_path` -> output `.ax` relative path, and `module_name` -> candidate paths.
+    let mut rel_to_out: BTreeMap<String, String> = BTreeMap::new();
     let mut mod_to_file: BTreeMap<String, String> = BTreeMap::new();
     for s in &plan.steps {
-        mod_to_file.insert(s.module_name.clone(), s.out_axon_file.clone());
+        rel_to_out.insert(s.rel_path.clone(), s.out_axon_file.clone());
+        mod_to_file
+            .entry(s.module_name.clone())
+            .or_insert_with(|| s.out_axon_file.clone());
     }
 
     // Also inspect C headers to pick up struct definitions for the matching `.c` file.
@@ -99,18 +104,35 @@ pub fn convert_repo(
         let src = fs::read_to_string(&src_path)
             .map_err(|e| format!("failed to read `{}`: {e}", src_path.display()))?;
 
+        // Build per-file import targets preferring `step.depends_on` (exact rel_path match).
+        let mut file_imports: Vec<String> = Vec::new();
+        for dep_rel in &step.depends_on {
+            if let Some(target_out) = rel_to_out.get(dep_rel) {
+                file_imports.push(relative_ax_import(&step.out_axon_file, target_out));
+            }
+        }
+        if file_imports.is_empty() {
+            for imp in &fa.internal_imports {
+                if let Some(target_out) = mod_to_file.get(imp) {
+                    if target_out != &step.out_axon_file {
+                        file_imports.push(relative_ax_import(&step.out_axon_file, target_out));
+                    }
+                }
+            }
+        }
+
         let include_bridge = bridge_so.is_some() && !fa.bridges_needed.is_empty();
         let mut ax_code = match fa.lang {
-            SourceLang::Python => convert_python_file(fa, &src, &mod_to_file, &global_fn_caps, &known_structs, include_bridge),
-            SourceLang::JsTs => convert_c_like_file(fa, &src, &mod_to_file, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::JsTs),
+            SourceLang::Python => convert_python_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, include_bridge),
+            SourceLang::JsTs => convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::JsTs),
             SourceLang::C => {
                 let extra_structs = c_header_structs
                     .get(&fa.module_name)
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
-                convert_c_like_file(fa, &src, &mod_to_file, &global_fn_caps, &known_structs, extra_structs, include_bridge, SourceLang::C)
+                convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, extra_structs, include_bridge, SourceLang::C)
             }
-            SourceLang::Java => convert_c_like_file(fa, &src, &mod_to_file, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::Java),
+            SourceLang::Java => convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::Java),
             _ => format!("// Unsupported primary language `{}` for automatic transpilation.\n// Use `axoning prompt` for AI-assisted migration.\n", fa.lang.name()),
         };
 
@@ -120,6 +142,10 @@ pub fn convert_repo(
         }
 
         let out_path = out_dir.join(&step.out_axon_file);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir `{}`: {e}", parent.display()))?;
+        }
         fs::write(&out_path, &ax_code)
             .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
         if step.is_entrypoint {
@@ -132,9 +158,12 @@ pub fn convert_repo(
     if !generated_files.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("main.ax")) {
         let mut s = String::from("// Synthesized entrypoint by axoning v1.0\n");
         for g in &generated_files {
-            if let Some(name) = g.file_name().and_then(|n| n.to_str()) {
-                let _ = writeln!(s, "import \"{name}\"");
-            }
+            let rel = g
+                .strip_prefix(out_dir)
+                .unwrap_or(g)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let _ = writeln!(s, "import \"{rel}\"");
         }
         s.push_str("\npub fn main(sys: SysCaps) -> Int {\n    return 0\n}\n");
         main_file = out_dir.join("main.ax");
@@ -273,20 +302,48 @@ fn map_type(raw: &str) -> String {
     }
 }
 
+fn relative_ax_import(from_rel: &str, to_rel: &str) -> String {
+    let from_dir = from_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let from_parts: Vec<&str> = if from_dir.is_empty() {
+        Vec::new()
+    } else {
+        from_dir.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
+    };
+    let to_parts: Vec<&str> = to_rel
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for &p in &to_parts[common..] {
+        out.push(p);
+    }
+    out.join("/")
+}
+
 fn build_imports_header(
     fa: &FileAudit,
-    mod_to_file: &BTreeMap<String, String>,
+    cur_out_file: &str,
+    file_imports: &[String],
     include_bridge: bool,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "// Migrated by axoning v1.0 from {} ({})", fa.rel_path, fa.lang.name());
     if include_bridge {
-        out.push_str("import \"shims/bridge.ax\"\n");
+        let bridge_rel = relative_ax_import(cur_out_file, "shims/bridge.ax");
+        let _ = writeln!(out, "import \"{bridge_rel}\"");
     }
-    for imp in &fa.internal_imports {
-        if let Some(target) = mod_to_file.get(imp) {
-            let _ = writeln!(out, "import \"{target}\"");
-        }
+    for imp in file_imports {
+        let _ = writeln!(out, "import \"{imp}\"");
     }
     out.push('\n');
     out
@@ -297,17 +354,19 @@ fn build_imports_header(
 fn convert_python_file(
     fa: &FileAudit,
     src: &str,
-    mod_to_file: &BTreeMap<String, String>,
+    cur_out_file: &str,
+    file_imports: &[String],
     global_fn_caps: &BTreeMap<String, Vec<String>>,
     known_structs: &BTreeSet<String>,
     include_bridge: bool,
 ) -> String {
-    let mut out = build_imports_header(fa, mod_to_file, include_bridge);
+    let mut out = build_imports_header(fa, cur_out_file, file_imports, include_bridge);
     let mut helpers = String::new();
 
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0usize;
     let mut needs_fs_helper = false;
+    let mut needs_parse_int_helper = false;
 
     while i < lines.len() {
         let raw = lines[i];
@@ -340,10 +399,13 @@ fn convert_python_file(
                     break;
                 }
                 if lt.starts_with("def ") {
-                    let (m_code, next_i, used_fs) =
+                    let (m_code, next_i, used_fs, used_pi) =
                         emit_py_function(&lines, i, Some(&cname), global_fn_caps, known_structs, &mut fields);
                     if used_fs {
                         needs_fs_helper = true;
+                    }
+                    if used_pi {
+                        needs_parse_int_helper = true;
                     }
                     methods_buf.push_str(&m_code);
                     methods_buf.push('\n');
@@ -364,10 +426,13 @@ fn convert_python_file(
         // Top-level Python def
         if trimmed.starts_with("def ") {
             let mut dummy_fields = Vec::new();
-            let (f_code, next_i, used_fs) =
+            let (f_code, next_i, used_fs, used_pi) =
                 emit_py_function(&lines, i, None, global_fn_caps, known_structs, &mut dummy_fields);
             if used_fs {
                 needs_fs_helper = true;
+            }
+            if used_pi {
+                needs_parse_int_helper = true;
             }
             out.push_str(&f_code);
             out.push('\n');
@@ -384,6 +449,18 @@ r#"fn __axoning_read_text(fs: FsReadCap, path: Str) -> Str {
     match fs.read_text(path) {
         Ok(content) => { return content },
         Err(_e) => { return "" },
+    }
+}
+
+"#
+        );
+    }
+    if needs_parse_int_helper {
+        helpers.push_str(
+r#"fn __axoning_parse_int(s: Str) -> Int {
+    match s.parse_int() {
+        Some(n) => { return n },
+        None => { return 0 },
     }
 }
 
@@ -410,7 +487,7 @@ fn emit_py_function(
     global_fn_caps: &BTreeMap<String, Vec<String>>,
     known_structs: &BTreeSet<String>,
     class_fields: &mut Vec<(String, String)>,
-) -> (String, usize, bool) {
+) -> (String, usize, bool, bool) {
     let header_raw = lines[start_idx];
     let base_indent = header_raw.len() - header_raw.trim_start().len();
     let header = header_raw.trim();
@@ -465,6 +542,7 @@ fn emit_py_function(
         seen_vars: params.iter().map(|(n, _)| n.clone()).collect(),
         uses_fs_helper: false,
         uses_regex_helper: false,
+        uses_parse_int_helper: false,
         known_structs: known_structs.clone(),
     };
 
@@ -665,7 +743,7 @@ fn emit_py_function(
 
     sig.push_str(&body);
     sig.push_str("}\n");
-    (sig, i, ctx.uses_fs_helper)
+    (sig, i, ctx.uses_fs_helper, ctx.uses_parse_int_helper)
 }
 
 // ---------- C-like (JS/TS, C, Java) multi-file converter ----------
@@ -673,14 +751,15 @@ fn emit_py_function(
 fn convert_c_like_file(
     fa: &FileAudit,
     src: &str,
-    mod_to_file: &BTreeMap<String, String>,
+    cur_out_file: &str,
+    file_imports: &[String],
     global_fn_caps: &BTreeMap<String, Vec<String>>,
     known_structs: &BTreeSet<String>,
     extra_structs: &[(String, Vec<(String, String)>)],
     include_bridge: bool,
     lang: SourceLang,
 ) -> String {
-    let mut out = build_imports_header(fa, mod_to_file, include_bridge);
+    let mut out = build_imports_header(fa, cur_out_file, file_imports, include_bridge);
     for (sname, fields) in extra_structs {
         let _ = writeln!(out, "struct {sname} {{");
         for (fn_n, ft) in fields {
@@ -691,8 +770,10 @@ fn convert_c_like_file(
 
     let mut cur_fn: Option<(String, bool, FnCtx, String, i32)> = None;
     let mut needs_fs_helper = false;
+    let mut needs_parse_int_helper = false;
 
-    for raw in src.lines() {
+    let lines: Vec<&str> = src.lines().collect();
+    for (line_idx, raw) in lines.iter().enumerate() {
         let t = raw.trim();
         if t.is_empty()
             || t.starts_with("//")
@@ -714,25 +795,23 @@ fn convert_c_like_file(
                     seen_vars: params.iter().map(|(n, _)| n.clone()).collect(),
                     uses_fs_helper: false,
                     uses_regex_helper: false,
+                    uses_parse_int_helper: false,
                     known_structs: known_structs.clone(),
                 };
                 let mut inferred_params = params.clone();
                 let mut inferred_ret = ret_ty.clone();
                 if !is_main && lang == SourceLang::JsTs {
-                    // Peek ahead into function body lines for lightweight Str/Void inference.
+                    // Peek ahead into function body lines strictly after `line_idx`.
                     let mut peek = String::new();
                     let mut pd = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
-                    let mut started = false;
-                    for raw2 in src.lines() {
-                        if !started {
-                            if raw2.trim() == t { started = true; }
-                            continue;
-                        }
+                    for raw2 in &lines[line_idx + 1..] {
                         let t2 = raw2.trim();
                         pd += (t2.matches('{').count() as i32) - (t2.matches('}').count() as i32);
                         peek.push_str(t2);
                         peek.push('\n');
-                        if pd <= 0 { break; }
+                        if pd <= 0 {
+                            break;
+                        }
                     }
                     for (pn, pt) in &mut inferred_params {
                         if pt == "Int" && (peek.contains(&format!("{pn} + \"")) || peek.contains(&format!("\" + {pn}"))) {
@@ -780,6 +859,9 @@ fn convert_c_like_file(
                 if ctx.uses_fs_helper {
                     needs_fs_helper = true;
                 }
+                if ctx.uses_parse_int_helper {
+                    needs_parse_int_helper = true;
+                }
                 out.push_str(buf);
                 cur_fn = None;
                 continue;
@@ -802,16 +884,27 @@ fn convert_c_like_file(
                 if ctx.uses_fs_helper {
                     needs_fs_helper = true;
                 }
+                if ctx.uses_parse_int_helper {
+                    needs_parse_int_helper = true;
+                }
                 out.push_str(buf);
                 cur_fn = None;
             }
         }
     }
 
+    let mut helpers = String::new();
     if needs_fs_helper {
-        let helper = "fn __axoning_read_text(fs: FsReadCap, path: Str) -> Str {\n    match fs.read_text(path) {\n        Ok(content) => { return content },\n        Err(_e) => { return \"\" },\n    }\n}\n\n";
+        helpers.push_str("fn __axoning_read_text(fs: FsReadCap, path: Str) -> Str {\n    match fs.read_text(path) {\n        Ok(content) => { return content },\n        Err(_e) => { return \"\" },\n    }\n}\n\n");
+    }
+    if needs_parse_int_helper {
+        helpers.push_str("fn __axoning_parse_int(s: Str) -> Int {\n    match s.parse_int() {\n        Some(n) => { return n },\n        None => { return 0 },\n    }\n}\n\n");
+    }
+    if !helpers.is_empty() {
         if let Some(pos) = out.find("\n\n") {
-            out.insert_str(pos + 2, helper);
+            out.insert_str(pos + 2, &helpers);
+        } else {
+            out.insert_str(0, &helpers);
         }
     }
 
@@ -1150,18 +1243,15 @@ fn translate_expr(
     s = replace_word(&s, "and", "&&");
     s = replace_word(&s, "or", "||");
     s = replace_word(&s, "not ", "!");
-    s = s.replace("===", "==").replace("!==", "!=");
+    s = replace_outside_strings(&s, "===", "==", false);
+    s = replace_outside_strings(&s, "!==", "!=", false);
 
     // `sys.argv[1:]` / `process.argv.slice(2)` -> `sys.args()`
-    if s.contains("sys.argv[1:]") {
-        s = s.replace("sys.argv[1:]", "sys.args()");
-    }
-    if s.contains("process.argv.slice(2)") {
-        s = s.replace("process.argv.slice(2)", "sys.args()");
-    }
+    s = replace_outside_strings(&s, "sys.argv[1:]", "sys.args()", false);
+    s = replace_outside_strings(&s, "process.argv.slice(2)", "sys.args()", false);
 
     // `open(path).read()` / `fs.readFileSync(path, ...)` -> `__axoning_read_text(fs, path)`
-    while let Some(pos) = s.find("open(") {
+    while let Some(pos) = find_outside_strings(&s, "open(") {
         if let Some(end_read) = s[pos..].find(").read()") {
             let inner = &s[pos + 5..pos + end_read];
             let path = inner.split(',').next().unwrap_or(inner).trim();
@@ -1173,7 +1263,7 @@ fn translate_expr(
             break;
         }
     }
-    while let Some(pos) = s.find("fs.readFileSync(") {
+    while let Some(pos) = find_outside_strings(&s, "fs.readFileSync(") {
         if let Some(end_p) = find_matching_paren(&s, pos + 15) {
             let inner = &s[pos + 16..end_p];
             let path = inner.split(',').next().unwrap_or(inner).trim();
@@ -1188,7 +1278,7 @@ fn translate_expr(
 
     // `re.search(pat, text)` / `re.match(pat, text)` -> `(ax_regex_match(pat, text) != 0)`
     for pat in ["re.search(", "re.match("] {
-        while let Some(pos) = s.find(pat) {
+        while let Some(pos) = find_outside_strings(&s, pat) {
             if let Some(end_p) = find_matching_paren(&s, pos + pat.len() - 1) {
                 let inner = &s[pos + pat.len()..end_p];
                 let repl = format!("(ax_regex_match({inner}) != 0)");
@@ -1200,29 +1290,35 @@ fn translate_expr(
         }
     }
 
-    // Python/JS string & math helpers
-    s = s.replace(".strip()", ".trim()");
-    s = s.replace(".upper()", ".to_upper()");
-    s = s.replace(".lower()", ".to_lower()");
-    s = s.replace(".toUpperCase()", ".to_upper()");
-    s = s.replace(".toLowerCase()", ".to_lower()");
-    s = s.replace(".length", ".len()");
-    s = s.replace("math.sqrt(", "sqrt(").replace("Math.sqrt(", "sqrt(");
-    s = s.replace("math.floor(", "floor(").replace("Math.floor(", "floor(");
-    s = s.replace("math.ceil(", "ceil(").replace("Math.ceil(", "ceil(");
+    // Python/JS string & math helpers (skip string literals and comments!)
+    s = replace_outside_strings(&s, ".strip()", ".trim()", false);
+    s = replace_outside_strings(&s, ".upper()", ".to_upper()", false);
+    s = replace_outside_strings(&s, ".lower()", ".to_lower()", false);
+    s = replace_outside_strings(&s, ".toUpperCase()", ".to_upper()", false);
+    s = replace_outside_strings(&s, ".toLowerCase()", ".to_lower()", false);
+    s = replace_outside_strings(&s, ".length", ".len()", false);
+    s = replace_outside_strings(&s, "math.sqrt(", "sqrt(", true);
+    s = replace_outside_strings(&s, "Math.sqrt(", "sqrt(", true);
+    s = replace_outside_strings(&s, "math.floor(", "floor(", true);
+    s = replace_outside_strings(&s, "Math.floor(", "floor(", true);
+    s = replace_outside_strings(&s, "math.ceil(", "ceil(", true);
+    s = replace_outside_strings(&s, "Math.ceil(", "ceil(", true);
 
     // `len(x)` -> `x.len()`, `str(x)` -> `x.to_str()`, `String(x)` -> `x.to_str()`
     s = rewrite_unary_call_to_method(&s, "len(", ".len()");
     s = rewrite_unary_call_to_method(&s, "str(", ".to_str()");
     s = rewrite_unary_call_to_method(&s, "String(", ".to_str()");
-    s = rewrite_unary_call_to_method(&s, "int(", ".parse_int()");
+    s = rewrite_int_cast(&s, ctx);
 
     // Rewrite constructor calls `ClassName(...)` -> `ClassName.new(...)`.
     for sname in &ctx.known_structs {
         let needle = format!("{sname}(");
         let new_needle = format!("{sname}.new(");
-        if s.contains(&needle) && !s.contains(&new_needle) && !s.contains(&format!("struct {sname}")) {
-            s = s.replace(&needle, &new_needle);
+        if find_outside_strings(&s, &needle).is_some()
+            && !s.contains(&new_needle)
+            && !s.contains(&format!("struct {sname}"))
+        {
+            s = replace_outside_strings(&s, &needle, &new_needle, true);
         }
     }
 
@@ -1232,17 +1328,17 @@ fn translate_expr(
             continue;
         }
         let needle = format!("{fname}(");
-        if s.contains(&needle) && !s.contains(&format!("fn {fname}(")) {
+        if find_outside_strings(&s, &needle).is_some() && !s.contains(&format!("fn {fname}(")) {
             let cap_args: Vec<&str> = caps.iter().map(|c| cap_arg_expr(c, ctx.is_main)).collect();
             let joined = cap_args.join(", ");
             let empty_call = format!("{fname}()");
-            if s.contains(&empty_call) {
-                s = s.replace(&empty_call, &format!("{fname}({joined})"));
+            if find_outside_strings(&s, &empty_call).is_some() {
+                s = replace_outside_strings(&s, &empty_call, &format!("{fname}({joined})"), true);
             } else {
                 // Avoid double-inserting if already forwarded.
                 let already = format!("{fname}({}", cap_args[0]);
-                if !s.contains(&already) {
-                    s = s.replace(&needle, &format!("{fname}({joined}, "));
+                if find_outside_strings(&s, &already).is_none() {
+                    s = replace_outside_strings(&s, &needle, &format!("{fname}({joined}, "), true);
                 }
             }
         }
@@ -1251,13 +1347,164 @@ fn translate_expr(
     s
 }
 
+fn find_outside_strings(input: &str, needle: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(nb) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn replace_outside_strings(
+    input: &str,
+    needle: &str,
+    repl: &str,
+    require_ident_boundary: bool,
+) -> String {
+    let bytes = input.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                quote = 0;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push_str(&input[i..]);
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(nb) {
+            let boundary_ok = !require_ident_boundary
+                || i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            if boundary_ok {
+                out.push_str(repl);
+                i += nb.len();
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn looks_float_expr(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.starts_with('"') || t.starts_with('\'') {
+        return false;
+    }
+    if t.contains("to_float") || t.contains("sqrt(") || t.contains("floor(") || t.contains("ceil(") {
+        return true;
+    }
+    // Numeric literal with decimal point (outside quotes)
+    let bytes = t.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'.'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn rewrite_int_cast(input: &str, ctx: &mut FnCtx) -> String {
+    let mut s = input.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = find_outside_strings(&s[search_from..], "int(") {
+        let pos = search_from + rel;
+        let ok_boundary = pos == 0
+            || (!(s.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                || s.as_bytes()[pos - 1] == b'_'
+                || s.as_bytes()[pos - 1] == b'.'));
+        if !ok_boundary {
+            search_from = pos + 4;
+            continue;
+        }
+        let open_p = pos + 3;
+        if let Some(close_p) = find_matching_paren(&s, open_p) {
+            let inner = s[open_p + 1..close_p].trim().to_string();
+            let repl = if looks_float_expr(&inner) {
+                format!("({inner}).to_int()")
+            } else {
+                ctx.uses_parse_int_helper = true;
+                format!("__axoning_parse_int({inner})")
+            };
+            s.replace_range(pos..=close_p, &repl);
+            search_from = pos + repl.len();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 fn rewrite_unary_call_to_method(input: &str, call_pfx: &str, method_sfx: &str) -> String {
     let mut s = input.to_string();
     let mut search_from = 0usize;
-    while let Some(rel) = s[search_from..].find(call_pfx) {
+    while let Some(rel) = find_outside_strings(&s[search_from..], call_pfx) {
         let pos = search_from + rel;
         let ok_boundary = pos == 0
-            || !s.as_bytes()[pos - 1].is_ascii_alphanumeric() && s.as_bytes()[pos - 1] != b'_';
+            || (!(s.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                || s.as_bytes()[pos - 1] == b'_'
+                || s.as_bytes()[pos - 1] == b'.'));
         if !ok_boundary {
             search_from = pos + call_pfx.len();
             continue;
@@ -1417,31 +1664,133 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
+fn build_import_line_map(
+    path: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<Option<(PathBuf, usize)>>,
+) -> Result<(), String> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("import ") {
+            let p = rest.trim().trim_matches('"').trim_end_matches(';');
+            let imp_path = parent.join(p);
+            build_import_line_map(&imp_path, visited, out)?;
+            // Matches axon-lang `load_recursive`: `combined.push('\n')` after each import.
+            out.push(None);
+        } else {
+            out.push(Some((path.to_path_buf(), idx + 1)));
+        }
+    }
+    Ok(())
+}
+
+fn char_span_to_byte_span(line: &str, col_1based: usize, char_len: usize) -> Option<(usize, usize)> {
+    let start_char = col_1based.saturating_sub(1);
+    let end_char = start_char.checked_add(char_len)?;
+    let mut start_byte = None;
+    let mut end_byte = None;
+    let mut count = 0usize;
+    for (byte_idx, _) in line.char_indices() {
+        if count == start_char {
+            start_byte = Some(byte_idx);
+        }
+        if count == end_char {
+            end_byte = Some(byte_idx);
+            break;
+        }
+        count += 1;
+    }
+    if start_byte.is_none() && count == start_char {
+        start_byte = Some(line.len());
+    }
+    if end_byte.is_none() {
+        end_byte = Some(line.len());
+    }
+    let (s, e) = (start_byte?, end_byte?);
+    if s < e && e <= line.len() && line.is_char_boundary(s) && line.is_char_boundary(e) {
+        Some((s, e))
+    } else {
+        None
+    }
+}
+
 fn apply_deterministic_fixes(
     file: &Path,
     fixes: &[crate::axonc::AiJsonFix],
 ) -> Result<usize, String> {
-    let content = fs::read_to_string(file).map_err(|e| e.to_string())?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let mut applied = 0usize;
+    let mut visited = BTreeSet::new();
+    let mut line_map: Vec<Option<(PathBuf, usize)>> = Vec::new();
+    build_import_line_map(file, &mut visited, &mut line_map)?;
+
+    // Group E_TYPE_MISMATCH edits by (target_file, local_1based_line).
+    let mut grouped: BTreeMap<(PathBuf, usize), Vec<&crate::axonc::AiJsonFix>> = BTreeMap::new();
     for fx in fixes {
         let Some(ref repl) = fx.replace_with else {
             continue;
         };
-        if fx.code == "E_TYPE_MISMATCH" && fx.line > 0 && fx.line <= lines.len() && fx.len > 0 {
-            let line = &mut lines[fx.line - 1];
-            let start = fx.col.saturating_sub(1);
-            let end = (start + fx.len).min(line.len());
-            if start < end && repl.contains('(') {
-                line.replace_range(start..end, repl);
-                applied += 1;
+        if fx.code == "E_TYPE_MISMATCH"
+            && fx.line > 0
+            && fx.line <= line_map.len()
+            && fx.len > 0
+            && repl.contains('(')
+        {
+            if let Some(Some((target_file, local_line))) = line_map.get(fx.line - 1) {
+                grouped
+                    .entry((target_file.clone(), *local_line))
+                    .or_default()
+                    .push(fx);
             }
         }
     }
-    if applied > 0 {
-        let mut updated = lines.join("\n");
-        updated.push('\n');
-        fs::write(file, updated).map_err(|e| e.to_string())?;
+
+    let mut applied = 0usize;
+    let mut file_cache: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut dirty_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for ((target_file, local_line), mut line_fixes) in grouped {
+        // Apply right-to-left so earlier column offsets remain valid.
+        line_fixes.sort_by(|a, b| b.col.cmp(&a.col));
+        if !file_cache.contains_key(&target_file) {
+            let content = fs::read_to_string(&target_file).map_err(|e| e.to_string())?;
+            file_cache.insert(
+                target_file.clone(),
+                content.lines().map(|l| l.to_string()).collect(),
+            );
+        }
+        let lines = file_cache.get_mut(&target_file).unwrap();
+        if local_line == 0 || local_line > lines.len() {
+            continue;
+        }
+        let line = &mut lines[local_line - 1];
+        let mut last_start = usize::MAX;
+        for fx in line_fixes {
+            let Some(ref repl) = fx.replace_with else {
+                continue;
+            };
+            if let Some((start, end)) = char_span_to_byte_span(line, fx.col, fx.len) {
+                if end <= last_start {
+                    line.replace_range(start..end, repl);
+                    last_start = start;
+                    applied += 1;
+                    dirty_files.insert(target_file.clone());
+                }
+            }
+        }
+    }
+
+    for target_file in dirty_files {
+        if let Some(lines) = file_cache.get(&target_file) {
+            let mut updated = lines.join("\n");
+            updated.push('\n');
+            fs::write(&target_file, updated).map_err(|e| e.to_string())?;
+        }
     }
     Ok(applied)
 }
@@ -1457,7 +1806,10 @@ fn write_manifest_and_report(
 ) -> Result<(), String> {
     let gfiles: Vec<String> = generated_files
         .iter()
-        .map(|p| json_str(&p.file_name().unwrap_or_default().to_string_lossy()))
+        .map(|p| {
+            let rel = p.strip_prefix(out_dir).unwrap_or(p);
+            json_str(&rel.to_string_lossy())
+        })
         .collect();
     let so_json = bridge_so
         .map(|p| json_str(&p.strip_prefix(out_dir).unwrap_or(p).to_string_lossy()))

@@ -5,13 +5,17 @@
 //! `exit_code`, `stdout`, `stderr`, and listed output files byte-for-byte.
 
 use crate::axonc::{
-    axonc_build_release_max, axonc_run, json_extract_array, json_get_str, json_parse_string_array,
-    json_str, run_cmd_with_stdin, split_json_array_objects, CmdOutput,
+    axonc_build_release_max, axonc_run, json_extract_array, json_extract_object, json_get_str,
+    json_parse_string_array, json_parse_string_map, json_str, run_cmd_with_stdin,
+    split_json_array_objects, CmdOutput,
 };
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct VerifyCase {
@@ -112,6 +116,9 @@ fn parse_verify_spec(json: &str) -> Result<VerifySpec, String> {
             .map(json_parse_string_array)
             .unwrap_or_default();
         let stdin = json_get_str(&obj, "stdin");
+        let env = json_extract_object(&obj, "env")
+            .map(json_parse_string_map)
+            .unwrap_or_default();
         let check_files = json_extract_array(&obj, "check_files")
             .map(json_parse_string_array)
             .unwrap_or_default();
@@ -119,7 +126,7 @@ fn parse_verify_spec(json: &str) -> Result<VerifySpec, String> {
             name,
             args,
             stdin,
-            env: Vec::new(),
+            env,
             check_files,
         });
     }
@@ -157,7 +164,12 @@ pub fn verify_parity(
     let resolved_orig_cmd: Vec<String> = if spec.orig_cmd.first().map(|s| s.as_str()) == Some("gcc")
         || spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_gcc__")
     {
-        let bin_path = std::env::temp_dir().join(format!("axoning_orig_{}", std::process::id()));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_path = std::env::temp_dir().join(format!(
+            "axoning_orig_{}_{}",
+            std::process::id(),
+            seq
+        ));
         let mut c = Command::new("gcc");
         c.current_dir(orig_dir).arg("-O2").arg("-o").arg(&bin_path);
         for arg in &spec.orig_cmd[1..] {
@@ -175,7 +187,12 @@ pub fn verify_parity(
 
     // Optionally pre-build AXON binary in `--release-max` mode.
     let tmp_axon_bin: Option<PathBuf> = if release_max {
-        let p = std::env::temp_dir().join(format!("axoning_axon_rm_{}", std::process::id()));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "axoning_axon_rm_{}_{}",
+            std::process::id(),
+            seq
+        ));
         axonc_build_release_max(&main_ax, &p, &link_libs)?;
         Some(p)
     } else {
