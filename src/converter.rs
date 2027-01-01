@@ -1,4 +1,4 @@
-//! Multi-file repository converter (Python, JS/TS, C, Java -> AXON v1.0)
+//! Multi-file repository converter (Python, JS/TS, C, Java -> AXON v2.1)
 //! with whole-repo capability propagation, automatic C FFI bridge wiring,
 //! deterministic `ai-json` auto-repair, and canonical formatting.
 
@@ -32,7 +32,7 @@ struct FnCtx {
     known_structs: BTreeSet<String>,
 }
 
-/// Convert an audited repository into a multi-file AXON v1.0 project.
+/// Convert an audited repository into a multi-file AXON v2.1 project.
 pub fn convert_repo(
     audit: &RepoAudit,
     plan: &MigrationPlan,
@@ -164,7 +164,7 @@ pub fn convert_repo(
 
     // If no file was flagged as entrypoint, synthesize a minimal `main.ax` importing all leaves.
     if !generated_files.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("main.ax")) {
-        let mut s = String::from("// Synthesized entrypoint by axoning v1.0\n");
+        let mut s = String::from("// Synthesized entrypoint by axoning v2.1\n");
         for g in &generated_files {
             let rel = g
                 .strip_prefix(out_dir)
@@ -355,7 +355,7 @@ fn build_imports_header(
     include_bridge: bool,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "// Migrated by axoning v2.0 from {} ({})", fa.rel_path, fa.lang.name());
+    let _ = writeln!(out, "// Migrated by axoning v2.1 from {} ({})", fa.rel_path, fa.lang.name());
     if include_bridge {
         let bridge_rel = relative_ax_import(cur_out_file, "shims/bridge.ax");
         let _ = writeln!(out, "import \"{bridge_rel}\"");
@@ -618,7 +618,7 @@ fn emit_py_function(
         }
 
         // Close blocks whose indent >= current line indent (unless `elif`/`else`).
-        let is_elif_or_else = lt.starts_with("elif ") || lt == "else:";
+        let is_elif_or_else = lt.starts_with("elif ") || lt.starts_with("elif(") || lt == "else:";
         while let Some(&top_ind) = block_stack.last() {
             if ind < top_ind {
                 block_stack.pop();
@@ -639,6 +639,7 @@ fn emit_py_function(
             } else {
                 let cond = lt
                     .strip_prefix("elif ")
+                    .or_else(|| lt.strip_prefix("elif"))
                     .unwrap()
                     .trim_end_matches(':')
                     .trim();
@@ -2008,7 +2009,12 @@ fn translate_rust_expr(
             i += 1;
             continue;
         }
-        if b == b'&' && bytes.get(i + 1) != Some(&b'&') {
+        if b == b'&' {
+            if bytes.get(i + 1) == Some(&b'&') {
+                out.push_str("&&");
+                i += 2;
+                continue;
+            }
             i += 1;
             continue;
         }
@@ -2665,19 +2671,187 @@ fn inject_cap_args(
     out
 }
 
+fn replace_py_not(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"not") {
+            let prev_ok = i == 0 || {
+                let pc = s[..i].chars().next_back().unwrap();
+                !(pc.is_alphanumeric() || pc == '_')
+            };
+            if prev_ok {
+                let mut j = i + 3;
+                if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    out.push('!');
+                    i = j;
+                    continue;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    out.push('!');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_py_strings(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Python raw string `r"..."` or `r'...'` on word boundary
+        if (b == b'r' || b == b'R')
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+        {
+            let prev_ok = i == 0 || {
+                let pc = s[..i].chars().next_back().unwrap();
+                !(pc.is_alphanumeric() || pc == '_')
+            };
+            if prev_ok {
+                let q = bytes[i + 1];
+                let mut j = i + 2;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == q {
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    out.push('"');
+                    for ch in s[i + 2..j].chars() {
+                        if ch == '\\' {
+                            out.push_str("\\\\");
+                        } else if ch == '"' {
+                            out.push_str("\\\"");
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    out.push('"');
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        // Existing double-quoted string: copy verbatim
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                if esc {
+                    esc = false;
+                } else if bytes[i] == b'\\' {
+                    esc = true;
+                } else if bytes[i] == b'"' {
+                    i += ch.len_utf8();
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        // Single-quoted string `'...'` -> `"..."`
+        if b == b'\'' {
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                out.push('"');
+                let inner = &s[i + 1..j];
+                let mut k = 0usize;
+                let ib = inner.as_bytes();
+                while k < ib.len() {
+                    if ib[k] == b'\\' && k + 1 < ib.len() && ib[k + 1] == b'\'' {
+                        out.push('\'');
+                        k += 2;
+                    } else if ib[k] == b'"' {
+                        out.push_str("\\\"");
+                        k += 1;
+                    } else {
+                        let ch = inner[k..].chars().next().unwrap();
+                        out.push(ch);
+                        k += ch.len_utf8();
+                    }
+                }
+                out.push('"');
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn translate_expr(
     expr: &str,
     ctx: &mut FnCtx,
     global_fn_caps: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let mut s = expr.trim().to_string();
+    let mut s = normalize_py_strings(expr.trim());
 
     // Common literals & boolean ops (Python/JS -> AXON)
     s = replace_word(&s, "True", "true");
     s = replace_word(&s, "False", "false");
     s = replace_word(&s, "and", "&&");
     s = replace_word(&s, "or", "||");
-    s = replace_word(&s, "not ", "!");
+    s = replace_py_not(&s);
     s = replace_outside_strings(&s, "===", "==", false);
     s = replace_outside_strings(&s, "!==", "!=", false);
 

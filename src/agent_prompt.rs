@@ -13,7 +13,7 @@ pub fn build_agent_prompt(audit: &RepoAudit, plan: &MigrationPlan) -> String {
     let _ = writeln!(out, "# AXONING Migration Brief: `{}`\n", audit.display_source);
     let _ = writeln!(
         out,
-        "Migrate this repository to **AXON v1.0** (`.ax`) with **zero lost features**. Activate the `axon` and `axoning` skills.\n"
+        "Migrate this repository to **AXON v2.1** (`.ax`) with **zero lost features**. Activate the `axon` and `axoning` skills.\n"
     );
     let _ = writeln!(out, "## Audit Summary");
     let _ = writeln!(
@@ -59,10 +59,15 @@ pub fn build_agent_prompt(audit: &RepoAudit, plan: &MigrationPlan) -> String {
         }
     }
 
+    out.push_str("\n## AXON v2.1 Migration Notes\n");
+    out.push_str("- Use packed byte buffers `Buffer.bytes(n)` / `FrameArena.alloc_bytes(n)` for binary data (8x less RAM than `Buffer[Int]`).\n");
+    out.push_str("- Capturing closures (`fn(x: Int) -> Int { x + k }`), `trait`/`impl`, and automatic stack promotion for non-escaping scalar structs are supported.\n");
+    out.push_str("- **Security caveat:** `extern \"C\"` calls guarded by `FfiCap` exit AXON's compile-time capability and memory-safety sandbox; keep FFI shims minimal and audited.\n");
+
     out.push_str("\n## Mandatory Verification Loop\n");
     out.push_str("1. Run `axoning convert <repo> -o <out-dir>` to generate the skeleton, imports, and C FFI bridge.\n");
     out.push_str("2. Finish any complex modules wave by wave (Wave 0 first), keeping all `extern \"C\"` shims for features outside AXON stdlib.\n");
-    out.push_str("3. Run `axonc check <out-dir>/main.ax --diag=ai-json` and apply every `deterministic_fixes` entry until `error_count == 0`.\n");
+    out.push_str("3. Run `axonc check <out-dir>/main.ax --fix --diag=ai-compact` until `\"status\":\"ok\"` (token-optimal single-line JSON).\n");
     out.push_str("4. Run `axoning verify <orig-dir> <out-dir> --format=json` until `parity_percent == 100.0`.\n");
     out.push_str("5. Format with `axonc fmt -w <out-dir>` before finishing.\n");
     out

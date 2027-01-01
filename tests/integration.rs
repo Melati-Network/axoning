@@ -715,4 +715,70 @@ fn test_v2_hardening_and_honest_lang_detection() {
     let _ = std::fs::remove_dir_all(&axon_d);
 }
 
+#[test]
+fn v2_1_converter_and_compact_diag_tests() {
+    use axoning::agent_prompt::build_agent_prompt;
+    use axoning::axonc::parse_ai_json_fixes;
+    use axoning::converter::convert_repo;
+    use axoning::planner::build_plan;
+    use axoning::scanner::scan_repo;
+
+    // 1. parse_ai_json_fixes accepts both --diag=ai-json and --diag=ai-compact.
+    let compact = r#"{"status":"error","file":"m.ax","errors":[{"code":"E_CAP_DENIED","line":2,"col":5,"message":"ambient `println`","fixes":[{"action":"use_capability","replace_with":"out.println(...)"}]}]}"#;
+    let fx = parse_ai_json_fixes(compact);
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].code, "E_CAP_DENIED");
+    assert_eq!(fx[0].line, 2);
+    assert_eq!(fx[0].col, 5);
+    assert_eq!(fx[0].replace_with.as_deref(), Some("out.println(...)"));
+
+    let stamp = std::process::id();
+    let py_dir = std::env::temp_dir().join(format!("axoning_v21_py_{stamp}"));
+    let py_out = std::env::temp_dir().join(format!("axoning_v21_py_out_{stamp}"));
+    let rs_dir = std::env::temp_dir().join(format!("axoning_v21_rs_{stamp}"));
+    let rs_out = std::env::temp_dir().join(format!("axoning_v21_rs_out_{stamp}"));
+    for d in [&py_dir, &py_out, &rs_dir, &rs_out] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    std::fs::create_dir_all(&py_dir).unwrap();
+    std::fs::create_dir_all(&rs_dir).unwrap();
+
+    // 2. Python elif, unary `not flag`, single-quoted strings, and raw strings r"..."
+    std::fs::write(
+        py_dir.join("main.py"),
+        "def classify(flag: bool, n: int) -> str:\n    if not flag:\n        return 'off'\n    elif n > 0:\n        return r\"pos\\n\"\n    else:\n        return 'zero'\n\nif __name__ == '__main__':\n    print(classify(False, 1))\n",
+    )
+    .unwrap();
+    let py_audit = scan_repo(&py_dir, "py_v21").expect("py scan");
+    let py_plan = build_plan(&py_audit);
+    let prompt = build_agent_prompt(&py_audit, &py_plan);
+    assert!(prompt.contains("AXON v2.1"), "prompt missing v2.1");
+    assert!(prompt.contains("--diag=ai-compact"), "prompt missing ai-compact");
+    assert!(prompt.contains("FfiCap"), "prompt missing FfiCap caveat");
+
+    convert_repo(&py_audit, &py_plan, &py_out, false).expect("py convert");
+    let py_ax = std::fs::read_to_string(py_out.join("main.ax")).expect("read py main.ax");
+    assert!(py_ax.contains("!flag"), "unary `not flag` not converted:\n{py_ax}");
+    assert!(py_ax.contains("} else if n > 0 {"), "elif not converted:\n{py_ax}");
+    assert!(py_ax.contains("\"off\""), "single quote not converted:\n{py_ax}");
+    assert!(py_ax.contains("\"pos\\\\n\""), "raw string not converted:\n{py_ax}");
+
+    // 3. Rust `&&` preserved while `&` borrow stripped
+    std::fs::write(
+        rs_dir.join("main.rs"),
+        "fn check(a: bool, b: bool, s: &str) -> bool {\n    return a && b && !s.is_empty();\n}\nfn main() {\n    let x = check(true, true, \"hi\");\n    println!(\"{}\", x);\n}\n",
+    )
+    .unwrap();
+    let rs_audit = scan_repo(&rs_dir, "rs_v21").expect("rs scan");
+    let rs_plan = build_plan(&rs_audit);
+    convert_repo(&rs_audit, &rs_plan, &rs_out, false).expect("rs convert");
+    let rs_ax = std::fs::read_to_string(rs_out.join("main.ax")).expect("read rs main.ax");
+    assert!(rs_ax.contains("a && b &&"), "Rust `&&` was corrupted:\n{rs_ax}");
+
+    for d in [&py_dir, &py_out, &rs_dir, &rs_out] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+
 

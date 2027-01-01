@@ -64,7 +64,7 @@ TARGETS=(
     "$HOME/.agents/skills/axoning"
 )
 
-echo "Installing AXONING v1.0 skill pack..."
+echo "Installing AXONING v2.1 skill pack..."
 for dest in "${TARGETS[@]}"; do
     mkdir -p "$dest/references"
     cp "$SRC_DIR/SKILL.md" "$dest/SKILL.md"

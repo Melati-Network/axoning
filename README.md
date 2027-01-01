@@ -10,9 +10,9 @@ Companion tool to **[`Melati-Network/axon-lang`](https://github.com/Melati-Netwo
 
 ---
 
-## Honest Scope & Limitations (`v2.0.0`)
+## Honest Scope & Limitations (`v2.1.0`)
 
-`axoning` automates the repetitive scaffolding, capability propagation, C FFI bridging, and parity testing of migrating **small-to-medium multi-file apps** into **AXON v2.0**. Be realistic about what it does:
+`axoning` automates the repetitive scaffolding, capability propagation, C FFI bridging, and parity testing of migrating **small-to-medium multi-file apps** into **AXON v2.1**. Be realistic about what it does:
 
 - **Supported source languages:** **Python** (`.py`), **JavaScript/TypeScript** (`.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`), **C** (`.c`/`.h`), **Java** (`.java`), **Go** (`.go`), and **Rust** (`.rs`). *(Kotlin `.kt` is **not** supported.)*
 - **Heuristic transpiler, not a full compiler frontend:** Complex dynamic Python metaprogramming, macro-heavy Rust, generics-heavy TypeScript/Java, or framework-coupled repos will emit `axonc check` diagnostics that require human or AI-agent follow-up (`axoning prompt`).
@@ -25,7 +25,7 @@ Companion tool to **[`Melati-Network/axon-lang`](https://github.com/Melati-Netwo
 
 1. **Audit (`axoning audit <path-or-git-url>`)** — Detects languages, internal vs. external deps, required AXON capabilities (`OutCap`, `ErrCap`, `InCap`, `FsReadCap`, `FsCap`, `EnvCap`, `ClockCap`, `NetCap`, `FfiCap`, `SysArgs`), and needed C bridges.
 2. **Plan (`axoning plan <path-or-git-url>`)** — Bottom-up Kahn topological wave plan with fixed-point capability propagation across functions and `Owner__method` calls.
-3. **Convert (`axoning convert <path-or-git-url> -o <out-dir>`)** — Transpiles to AXON v2.0, compiles thread-safe `shims/axoning_bridge.c` (`-Wall -Wextra -Werror -pthread`) only when needed, runs `axonc fmt -w`, and runs `axonc check --fix --diag=ai-json` plus deterministic repair rounds.
+3. **Convert (`axoning convert <path-or-git-url> -o <out-dir>`)** — Transpiles to AXON v2.1 (with improved Python `elif`/`not`/raw & single-quoted strings and Rust `&&` vs `&` handling), compiles thread-safe `shims/axoning_bridge.c` (`-Wall -Wextra -Werror -pthread`) only when needed, runs `axonc fmt -w`, and runs `axonc check --fix` plus deterministic repair rounds (supporting both `--diag=ai-json` and `--diag=ai-compact`).
 4. **Verify (`axoning verify <orig-dir> <axon-dir> [--release-max] [--trust-verify-spec]`)** — Compares `exit_code`, `stdout`, `stderr`, and output files byte-for-byte with a 30s per-case timeout, path-traversal guard, and failure when expected `check_files` are not produced.
 5. **Benchmark (`axoning bench <orig-dir> <axon-dir>`)** — Parity-gated benchmark comparing original vs AXON JIT vs `--release-max`.
 6. **Doctor (`axoning doctor`)** — Probes `axonc` (via `AXONC_BIN`, `PATH`, `~/.local/bin/axonc`, `~/.cargo/bin/axonc`), `gcc`, `git`, `python3`, `node`, `go`, `rustc`, `javac`, `java`.
@@ -58,7 +58,7 @@ Windows PowerShell:
 irm https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install.ps1 | iex
 ```
 
-GitHub Action: `uses: Melati-Network/setup-axon@v2.0.1` with `with-axoning: 'true'`.
+GitHub Action: `uses: Melati-Network/setup-axon@v2.1.0` with `with-axoning: 'true'`.
 
 ---
 
@@ -77,7 +77,7 @@ axoning migrate samples/java_orders -o /tmp/migrated_java --release-max
 axoning doctor
 ```
 
-All 9 samples + v2.0 hardening tests pass (`cargo test`: **20 / 20**, 0 warnings).
+All 9 samples + v2.1 hardening/converter tests pass (`cargo test`: **21 / 21**, 0 warnings).
 
 ## License
 

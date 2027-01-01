@@ -2,6 +2,14 @@
 
 All notable changes to **`axoning`** are documented in this file.
 
+## v2.1.0 — 2027-01-01
+
+### Token-Efficiency, Converter Bug Fixes & AXON v2.1 Alignment
+- **AI-Compact Diagnostics (`src/axonc.rs`):** `parse_ai_json_fixes` now accepts both `--diag=ai-json` (`diagnostics`/`deterministic_fixes`) and `--diag=ai-compact` (`errors`/`fixes`).
+- **Python & Rust Converter Fixes (`src/converter.rs`):** Fixed Rust `&&` vs `&` corruption in `translate_rust_expr`, fixed Python unary `not` (`replace_py_not` handling `not flag` and `not(x)`), added `elif(` handling, and added `normalize_py_strings` (`'...'`, `r"..."`, `r'...'` -> double-quoted strings).
+- **v2.1 Prompts & Headers:** Updated `src/agent_prompt.rs` (`AXON v2.1`, `--fix --diag=ai-compact`, `Buffer.bytes`, capturing closures, `FfiCap` unsandboxed caveat), `src/converter.rs`, `src/ffi_bridge.rs`, `scripts/install-skill.sh`, and `.agents/skills/axoning/SKILL.md`.
+- **Verified:** 21/21 `cargo test` (0 warnings).
+
 ## v2.0.0 — 2027-01-01
 
 ### Hardening, Security & Honest v2.0 Alignment

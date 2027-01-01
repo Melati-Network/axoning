@@ -1,4 +1,4 @@
-//! `axoning` CLI v2.0.0 — Convert entire repositories/apps to AXON v2.0 with parity verification.
+//! `axoning` CLI v2.1.0 — Convert entire repositories/apps to AXON v2.1 with parity verification.
 
 use axoning::agent_prompt::build_agent_prompt;
 use axoning::bench::{format_bench_human, format_bench_json, run_bench};
@@ -14,11 +14,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.1.0";
 
 fn print_help() {
     println!(
-        "axoning {VERSION} — Repo-to-AXON v2.0 Migration & Parity Verification Engine
+        "axoning {VERSION} — Repo-to-AXON v2.1 Migration & Parity Verification Engine
 
 USAGE:
     axoning <COMMAND> [OPTIONS]
@@ -31,7 +31,7 @@ COMMANDS:
         Compute a bottom-up topological migration plan with capability propagation.
 
     convert <path-or-git-url> -o <out-dir> [--no-ffi] [--format=human|json]
-        Convert a multi-file repo to AXON v2.0 (+ auto C FFI bridge + axon.toml + axonc check --fix).
+        Convert a multi-file repo to AXON v2.1 (+ auto C FFI bridge + axon.toml + axonc check --fix).
 
     verify <orig-dir> <axon-dir> [--spec <verify.json>] [--release-max] [--trust-verify-spec] [--format=human|json]
         Run behavioral parity tests comparing original app vs AXON output.

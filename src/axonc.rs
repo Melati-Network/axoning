@@ -543,9 +543,11 @@ pub fn json_parse_string_array(arr: &str) -> Vec<String> {
     out
 }
 
-/// Extract deterministic fixes from `axonc check --diag=ai-json`.
+/// Extract deterministic fixes from `axonc check --diag=ai-json` or `--diag=ai-compact`.
 pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
-    let Some(arr) = json_extract_array(json, "diagnostics") else {
+    let Some(arr) = json_extract_array(json, "diagnostics")
+        .or_else(|| json_extract_array(json, "errors"))
+    else {
         return Vec::new();
     };
     let mut fixes = Vec::new();
@@ -564,6 +566,7 @@ pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
             .or_else(|| json_get_usize(&obj, "len"))
             .unwrap_or(0);
         let replace_with = json_extract_array(&obj, "deterministic_fixes")
+            .or_else(|| json_extract_array(&obj, "fixes"))
             .and_then(|fa| split_json_array_objects(fa).into_iter().next())
             .and_then(|fobj| json_get_str(&fobj, "replace_with"));
         fixes.push(AiJsonFix {
