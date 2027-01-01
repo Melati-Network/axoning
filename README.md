@@ -39,7 +39,18 @@ Windows PowerShell:
 irm https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts/install.ps1 | iex
 ```
 
-Package manifests are also included under [`packaging/homebrew/axoning.rb`](./packaging/homebrew/axoning.rb) and [`packaging/scoop/axoning.json`](./packaging/scoop/axoning.json). Or build from source with Cargo:
+Package managers ([`homebrew-tap`](https://github.com/Melati-Network/homebrew-tap) & [`scoop-bucket`](https://github.com/Melati-Network/scoop-bucket)):
+
+```bash
+# macOS / Linux (Homebrew)
+brew install Melati-Network/tap/axon-lang Melati-Network/tap/axoning
+
+# Windows (Scoop)
+scoop bucket add melati https://github.com/Melati-Network/scoop-bucket
+scoop install axon-lang axoning
+```
+
+Or build from source with Cargo:
 
 ```bash
 cargo install --git https://github.com/Melati-Network/axon-lang.git

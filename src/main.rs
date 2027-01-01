@@ -1,4 +1,4 @@
-//! `axoning` CLI v1.0.0 — Convert entire repositories/apps to AXON with 100% parity verification.
+//! `axoning` CLI v1.1.0 — Convert entire repositories/apps to AXON with 100% parity verification.
 
 use axoning::agent_prompt::build_agent_prompt;
 use axoning::bench::{format_bench_human, format_bench_json, run_bench};
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
 
 fn print_help() {
     println!(

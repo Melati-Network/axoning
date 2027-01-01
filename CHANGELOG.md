@@ -2,6 +2,13 @@
 
 All notable changes to **`axoning`** are documented in this file.
 
+## v1.1.0 — 2027-01-01
+
+### Ecosystem Distribution & Satellite Repos
+- Aligned version strings and package manifests to `1.1.0` alongside `axon-lang` v1.1.0.
+- Published companion satellite repositories: [`Melati-Network/homebrew-tap`](https://github.com/Melati-Network/homebrew-tap) (`brew install Melati-Network/tap/axoning`), [`Melati-Network/scoop-bucket`](https://github.com/Melati-Network/scoop-bucket) (`scoop install axoning`), and [`Melati-Network/setup-axon`](https://github.com/Melati-Network/setup-axon) (`with-axoning: true`).
+- Tagged `v1.1.0` to trigger the 4-target prebuilt binary release workflow (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `win64`).
+
 ## v1.0.0 — 2027-01-01
 
 ### Core Migration Engine
