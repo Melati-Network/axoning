@@ -82,6 +82,10 @@ pub fn load_or_detect_spec(orig_dir: &Path, spec_override: Option<&Path>) -> Res
         let mut cmd = vec!["__axoning_gcc__".to_string()];
         cmd.extend(c_files);
         cmd
+    } else if orig_dir.join("main.go").is_file() {
+        vec!["__axoning_go__".to_string()]
+    } else if orig_dir.join("main.rs").is_file() {
+        vec!["__axoning_rustc__".to_string(), "main.rs".to_string()]
     } else {
         return Err(format!(
             "no `axoning.verify.json` found in `{}` and could not auto-detect entrypoint",
@@ -178,6 +182,60 @@ pub fn verify_parity(
         let st = c.status().map_err(|e| format!("failed to compile original C app: {e}"))?;
         if !st.success() {
             return Err("failed to compile original C project for parity verification".to_string());
+        }
+        tmp_orig_bin = Some(bin_path.clone());
+        vec![bin_path.to_string_lossy().to_string()]
+    } else if spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_go__") {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_path = std::env::temp_dir().join(format!(
+            "axoning_orig_go_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let mut c = Command::new("go");
+        c.current_dir(orig_dir).args(["build", "-o"]).arg(&bin_path);
+        if orig_dir.join("go.mod").is_file() {
+            c.arg(".");
+        } else if spec.orig_cmd.len() > 1 {
+            for arg in &spec.orig_cmd[1..] {
+                c.arg(arg);
+            }
+        } else {
+            let go_files: Vec<String> = fs::read_dir(orig_dir)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.extension().and_then(|x| x.to_str()) == Some("go"))
+                        .then(|| p.file_name().unwrap().to_string_lossy().to_string())
+                })
+                .collect();
+            for gf in go_files {
+                c.arg(gf);
+            }
+        }
+        let st = c.status().map_err(|e| format!("failed to compile original Go app: {e}"))?;
+        if !st.success() {
+            return Err("failed to compile original Go project for parity verification".to_string());
+        }
+        tmp_orig_bin = Some(bin_path.clone());
+        vec![bin_path.to_string_lossy().to_string()]
+    } else if spec.orig_cmd.first().map(|s| s.as_str()) == Some("__axoning_rustc__") {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_path = std::env::temp_dir().join(format!(
+            "axoning_orig_rs_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let entry = spec.orig_cmd.get(1).map(|s| s.as_str()).unwrap_or("main.rs");
+        let st = Command::new("rustc")
+            .current_dir(orig_dir)
+            .args(["-O", entry, "-o"])
+            .arg(&bin_path)
+            .status()
+            .map_err(|e| format!("failed to compile original Rust app: {e}"))?;
+        if !st.success() {
+            return Err("failed to compile original Rust project for parity verification".to_string());
         }
         tmp_orig_bin = Some(bin_path.clone());
         vec![bin_path.to_string_lossy().to_string()]

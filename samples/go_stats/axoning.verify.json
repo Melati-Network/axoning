@@ -1,0 +1,9 @@
+{
+  "orig_cmd": ["__axoning_go__"],
+  "cases": [
+    {
+      "name": "default_go_stats",
+      "args": []
+    }
+  ]
+}

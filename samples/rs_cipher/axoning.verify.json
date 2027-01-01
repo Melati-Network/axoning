@@ -1,0 +1,9 @@
+{
+  "orig_cmd": ["__axoning_rustc__", "main.rs"],
+  "cases": [
+    {
+      "name": "default_rs_cipher",
+      "args": []
+    }
+  ]
+}

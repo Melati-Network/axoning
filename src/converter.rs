@@ -133,7 +133,8 @@ pub fn convert_repo(
                 convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, extra_structs, include_bridge, SourceLang::C)
             }
             SourceLang::Java => convert_c_like_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, &[], include_bridge, SourceLang::Java),
-            _ => format!("// Unsupported primary language `{}` for automatic transpilation.\n// Use `axoning prompt` for AI-assisted migration.\n", fa.lang.name()),
+            SourceLang::Go => convert_go_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, include_bridge),
+            SourceLang::Rust => convert_rust_file(fa, &src, &step.out_axon_file, &file_imports, &global_fn_caps, &known_structs, include_bridge),
         };
 
         // Ensure entrypoint has `pub fn main(sys: SysCaps) -> Int`
@@ -1230,6 +1231,834 @@ fn translate_stmt(
     translate_expr(t, ctx, global_fn_caps)
 }
 
+// ---------- Go multi-file converter ----------
+
+fn map_go_type(ty: &str) -> String {
+    let t = ty.trim();
+    if let Some(elem) = t.strip_prefix("[]") {
+        return format!("List[{}]", map_go_type(elem));
+    }
+    if let Some(rest) = t.strip_prefix("map[") {
+        if let Some((k, v)) = rest.split_once(']') {
+            return format!("Map[{}, {}]", map_go_type(k), map_go_type(v));
+        }
+    }
+    let t = t.trim_start_matches('*');
+    match t {
+        "int" | "int64" | "int32" | "uint" | "uint64" | "uint32" | "rune" | "byte" => "Int".to_string(),
+        "float64" | "float32" => "f64".to_string(),
+        "string" => "Str".to_string(),
+        "bool" => "Bool".to_string(),
+        "" => "Void".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_go_params(raw: &str) -> Vec<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let groups = split_top_level_args(trimmed);
+    let mut parsed: Vec<(Vec<String>, Option<String>)> = Vec::new();
+    for g in groups {
+        let g = g.trim();
+        if g.is_empty() {
+            continue;
+        }
+        // Check if group has both name and type (e.g. `a int`, `vals []int`, `m map[string]int`)
+        if let Some(sp) = g.find(|c: char| c.is_ascii_whitespace()) {
+            let name = g[..sp].trim().to_string();
+            let ty = g[sp..].trim().to_string();
+            parsed.push((vec![name], Some(ty)));
+        } else {
+            // Grouped parameter sharing type with a following param: `a, b int`
+            parsed.push((vec![g.to_string()], None));
+        }
+    }
+    // Back-fill types for grouped parameters (`a, b int` -> `a: Int, b: Int`).
+    let mut last_ty = "Int".to_string();
+    for i in (0..parsed.len()).rev() {
+        if let Some(ref ty) = parsed[i].1 {
+            last_ty = ty.clone();
+        } else {
+            parsed[i].1 = Some(last_ty.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for (names, ty_opt) in parsed {
+        let ax_ty = map_go_type(ty_opt.as_deref().unwrap_or("int"));
+        for n in names {
+            out.push((n, ax_ty.clone()));
+        }
+    }
+    out
+}
+
+fn convert_go_file(
+    fa: &FileAudit,
+    src: &str,
+    cur_out_file: &str,
+    file_imports: &[String],
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+    known_structs: &BTreeSet<String>,
+    include_bridge: bool,
+) -> String {
+    let mut out = build_imports_header(fa, cur_out_file, file_imports, include_bridge);
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    let mut in_import_block = false;
+    let mut ctx: Option<FnCtx> = None;
+    let mut brace_depth = 0i32;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let t = raw.trim();
+        i += 1;
+
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if in_import_block {
+            if t.contains(')') {
+                in_import_block = false;
+            }
+            continue;
+        }
+        if ctx.is_none() {
+            if t.starts_with("package ") {
+                continue;
+            }
+            if t.starts_with("import (") {
+                in_import_block = true;
+                continue;
+            }
+            if t.starts_with("import ") {
+                continue;
+            }
+            // `type Name struct { ... }`
+            if let Some(rest) = t.strip_prefix("type ") {
+                if let Some((sname, after)) = rest.split_once(" struct") {
+                    let sname = sname.trim();
+                    if after.trim_start().starts_with('{') {
+                        let _ = writeln!(out, "struct {sname} {{");
+                        let mut sd = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                        while sd > 0 && i < lines.len() {
+                            let ft = lines[i].trim();
+                            i += 1;
+                            sd += (ft.matches('{').count() as i32) - (ft.matches('}').count() as i32);
+                            if ft.is_empty() || ft.starts_with("//") || ft == "}" {
+                                continue;
+                            }
+                            if let Some(sp) = ft.find(|c: char| c.is_ascii_whitespace()) {
+                                let fname = ft[..sp].trim();
+                                let fty = map_go_type(ft[sp..].trim());
+                                let _ = writeln!(out, "    {fname}: {fty},");
+                            }
+                        }
+                        out.push_str("}\n\n");
+                        continue;
+                    }
+                }
+            }
+            // Function or method: `func (s Series) Adjusted(delta int) int {` or `func SumSlice(vals []int) int {`
+            if let Some(rest) = t.strip_prefix("func ") {
+                let (owner, recv_name, sig_rest) = if let Some(after_lp) = rest.strip_prefix('(') {
+                    if let Some(rp) = after_lp.find(')') {
+                        let recv = after_lp[..rp].trim();
+                        let parts: Vec<&str> = recv.split_whitespace().collect();
+                        let rn = parts.first().copied().unwrap_or("self").to_string();
+                        let ot = parts.last().copied().unwrap_or("").trim_start_matches('*').to_string();
+                        (Some(ot), Some(rn), after_lp[rp + 1..].trim())
+                    } else {
+                        (None, None, rest)
+                    }
+                } else {
+                    (None, None, rest)
+                };
+                if let Some(lp) = sig_rest.find('(') {
+                    let fname = sig_rest[..lp].trim();
+                    let is_main = fname == "main" && owner.is_none();
+                    if let Some(rp_rel) = find_matching_paren(sig_rest, lp) {
+                        let params_raw = &sig_rest[lp + 1..rp_rel];
+                        let after_params = sig_rest[rp_rel + 1..]
+                            .split('{')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let ret_ty = if is_main {
+                            "Int".to_string()
+                        } else if after_params.is_empty() {
+                            "Void".to_string()
+                        } else {
+                            map_go_type(after_params.trim_matches(['(', ')']))
+                        };
+                        let mut params: Vec<String> = Vec::new();
+                        let mut seen_vars = BTreeSet::new();
+                        if is_main {
+                            params.push("sys: SysCaps".to_string());
+                        } else {
+                            if owner.is_some() {
+                                params.push("self".to_string());
+                                if let Some(ref rn) = recv_name {
+                                    seen_vars.insert(rn.clone());
+                                }
+                            }
+                            if let Some(caps) = global_fn_caps.get(fname) {
+                                for c in caps {
+                                    let pn = cap_param_name(c);
+                                    params.push(format!("{pn}: {c}"));
+                                }
+                            }
+                            for (pn, pt) in parse_go_params(params_raw) {
+                                seen_vars.insert(pn.clone());
+                                params.push(format!("{pn}: {pt}"));
+                            }
+                        }
+                        let pub_pfx = if is_main { "pub " } else { "" };
+                        let full_name = if let Some(ref o) = owner {
+                            format!("{o}.{fname}")
+                        } else {
+                            fname.to_string()
+                        };
+                        let _ = writeln!(out, "{pub_pfx}fn {full_name}({}) -> {ret_ty} {{", params.join(", "));
+                        ctx = Some(FnCtx {
+                            is_main,
+                            seen_vars,
+                            uses_fs_helper: false,
+                            uses_regex_helper: false,
+                            uses_parse_int_helper: false,
+                            known_structs: known_structs.clone(),
+                        });
+                        // Store receiver alias mapping inside recv_name substitution if needed.
+                        if let Some(ref rn) = recv_name {
+                            if rn != "self" {
+                                // Track via a synthetic marker in seen_vars? Handled below via line replacement.
+                                let _ = rn;
+                            }
+                        }
+                        brace_depth = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                        // Remember receiver name for Go method body rewriting.
+                        if let Some(ref rn) = recv_name {
+                            if rn != "self" {
+                                if let Some(ref mut c) = ctx {
+                                    c.seen_vars.insert(format!("__go_recv__:{rn}"));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Inside Go function body.
+        let c = ctx.as_mut().unwrap();
+        let recv_alias = c
+            .seen_vars
+            .iter()
+            .find_map(|v| v.strip_prefix("__go_recv__:").map(|s| s.to_string()));
+        let mut line = t.to_string();
+        if let Some(ref rn) = recv_alias {
+            line = replace_word(&line, rn, "self");
+        }
+        let open_c = line.matches('{').count() as i32;
+        let close_c = line.matches('}').count() as i32;
+        let new_depth = brace_depth + open_c - close_c;
+
+        if line == "}" {
+            brace_depth = new_depth;
+            if brace_depth <= 0 {
+                if c.is_main {
+                    out.push_str("    return 0\n");
+                }
+                out.push_str("}\n\n");
+                ctx = None;
+                brace_depth = 0;
+            } else {
+                push_indent(&mut out, brace_depth as usize);
+                out.push_str("}\n");
+            }
+            continue;
+        }
+
+        let stmt_indent = brace_depth.max(1) as usize;
+        let translated = translate_go_stmt(&line, c, global_fn_caps);
+        push_indent(&mut out, stmt_indent);
+        out.push_str(&translated);
+        out.push('\n');
+        brace_depth = new_depth;
+    }
+
+    out
+}
+
+fn translate_go_stmt(
+    t: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let line = t.trim().trim_end_matches(';');
+    if let Some(rest) = line.strip_prefix("return ") {
+        return format!("return {}", translate_go_expr(rest, ctx, global_fn_caps));
+    }
+    if line == "return" {
+        return "return".to_string();
+    }
+    // `for _, v := range xs {`
+    if let Some(rest) = line.strip_prefix("for ") {
+        if let Some((lhs, rhs)) = rest.split_once(" range ") {
+            let var = lhs
+                .split(',')
+                .last()
+                .unwrap_or("item")
+                .trim()
+                .trim_end_matches(":=")
+                .trim();
+            let iter = rhs.trim_end_matches('{').trim();
+            let iter_t = translate_go_expr(iter, ctx, global_fn_caps);
+            return format!("for {var} in {iter_t} {{");
+        }
+        let cond = rest.trim_end_matches('{').trim();
+        let cond_t = translate_go_expr(cond, ctx, global_fn_caps);
+        return format!("while {cond_t} {{");
+    }
+    if let Some(rest) = line.strip_prefix("if ") {
+        let cond = rest.trim_end_matches('{').trim();
+        let cond_t = translate_go_expr(cond, ctx, global_fn_caps);
+        return format!("if {cond_t} {{");
+    }
+    if line.starts_with("} else") {
+        let rest = line.trim_end_matches('{').trim();
+        return format!("{rest} {{");
+    }
+    // Short var declaration: `x := expr`
+    if let Some((lhs, rhs)) = line.split_once(":=") {
+        let name = lhs.trim();
+        let rhs_t = translate_go_expr(rhs.trim(), ctx, global_fn_caps);
+        ctx.seen_vars.insert(name.to_string());
+        return format!("var {name} = {rhs_t}");
+    }
+    for op in ["+=", "-=", "*=", "/="] {
+        if let Some((lhs, rhs)) = line.split_once(op) {
+            return format!(
+                "{} {op} {}",
+                lhs.trim(),
+                translate_go_expr(rhs.trim(), ctx, global_fn_caps)
+            );
+        }
+    }
+    if let Some(pos) = find_outside_strings(line, " = ") {
+        let lhs = line[..pos].trim();
+        let rhs = line[pos + 3..].trim();
+        return format!("{lhs} = {}", translate_go_expr(rhs, ctx, global_fn_caps));
+    }
+    translate_go_expr(line, ctx, global_fn_caps)
+}
+
+fn translate_go_expr(
+    expr: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut s = expr.trim().to_string();
+    // Slice literal: `[]int{4, 8, 15}` -> `[4, 8, 15]`
+    if let Some(brace) = s.find('{') {
+        let prefix = s[..brace].trim();
+        if prefix.starts_with("[]") && s.ends_with('}') {
+            let inner = s[brace + 1..s.len() - 1].trim();
+            return format!("[{inner}]");
+        }
+    }
+    // Go struct literal: `Series{Label: "cpu", Base: 100}` -> `Series { Label: "cpu", Base: 100 }`
+    if let Some(brace) = find_outside_strings(&s, "{") {
+        let name = s[..brace].trim();
+        if ctx.known_structs.contains(name) && s.ends_with('}') {
+            let inner = s[brace + 1..s.len() - 1].trim();
+            return format!("{name} {{ {inner} }}");
+        }
+    }
+    let out_cap = if ctx.is_main { "sys.out" } else { "out" };
+    s = replace_outside_strings(&s, "fmt.Println(", &format!("{out_cap}.println("), false);
+    s = replace_outside_strings(&s, "fmt.Print(", &format!("{out_cap}.print("), false);
+    s = rewrite_unary_call_to_method(&s, "strings.ToUpper(", ".to_upper()");
+    s = rewrite_unary_call_to_method(&s, "strings.ToLower(", ".to_lower()");
+    s = rewrite_unary_call_to_method(&s, "strings.TrimSpace(", ".trim()");
+    s = rewrite_unary_call_to_method(&s, "len(", ".len()");
+    s = inject_cap_args(&s, ctx, global_fn_caps);
+    s
+}
+
+// ---------- Rust multi-file converter ----------
+
+fn map_rust_type(ty: &str) -> String {
+    let t = ty.trim().trim_start_matches('&').trim();
+    if let Some(inner) = t.strip_prefix("Vec<").and_then(|x| x.strip_suffix('>')) {
+        return format!("List[{}]", map_rust_type(inner));
+    }
+    if let Some(inner) = t.strip_prefix("Option<").and_then(|x| x.strip_suffix('>')) {
+        return format!("Opt[{}]", map_rust_type(inner));
+    }
+    if let Some(inner) = t.strip_prefix("HashMap<").and_then(|x| x.strip_suffix('>')) {
+        let parts = split_top_level_args(inner);
+        if parts.len() == 2 {
+            return format!("Map[{}, {}]", map_rust_type(&parts[0]), map_rust_type(&parts[1]));
+        }
+    }
+    match t {
+        "i64" | "i32" | "isize" | "usize" | "u64" | "u32" | "u8" => "Int".to_string(),
+        "f64" | "f32" => "f64".to_string(),
+        "String" | "str" => "Str".to_string(),
+        "bool" => "Bool".to_string(),
+        "()" | "" => "Void".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_rust_params(raw: &str) -> (bool, Vec<(String, String)>) {
+    let mut has_self = false;
+    let mut out = Vec::new();
+    for part in split_top_level_args(raw) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if matches!(p, "self" | "&self" | "&mut self" | "mut self") {
+            has_self = true;
+            continue;
+        }
+        if let Some((name, ty)) = p.split_once(':') {
+            let clean_name = name.trim().trim_start_matches("mut ").trim().to_string();
+            out.push((clean_name, map_rust_type(ty)));
+        }
+    }
+    (has_self, out)
+}
+
+fn convert_rust_file(
+    fa: &FileAudit,
+    src: &str,
+    cur_out_file: &str,
+    file_imports: &[String],
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+    known_structs: &BTreeSet<String>,
+    include_bridge: bool,
+) -> String {
+    let mut out = build_imports_header(fa, cur_out_file, file_imports, include_bridge);
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    let mut cur_owner: Option<String> = None;
+    let mut impl_depth = 0i32;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let t = raw.trim();
+        i += 1;
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        let clean = t.strip_prefix("pub ").unwrap_or(t).trim();
+        if clean.starts_with("mod ") || clean.starts_with("use ") {
+            continue;
+        }
+        // `struct Name { ... }`
+        if let Some(rest) = clean.strip_prefix("struct ") {
+            let sname = rest
+                .split(['{', ' ', '<'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !sname.is_empty() && clean.contains('{') {
+                let _ = writeln!(out, "struct {sname} {{");
+                let mut sd = (clean.matches('{').count() as i32) - (clean.matches('}').count() as i32);
+                while sd > 0 && i < lines.len() {
+                    let ft = lines[i].trim();
+                    i += 1;
+                    sd += (ft.matches('{').count() as i32) - (ft.matches('}').count() as i32);
+                    if ft.is_empty() || ft.starts_with("//") || ft == "}" {
+                        continue;
+                    }
+                    let fc = ft.strip_prefix("pub ").unwrap_or(ft).trim().trim_end_matches(',');
+                    if let Some((fnm, fty)) = fc.split_once(':') {
+                        let _ = writeln!(out, "    {}: {},", fnm.trim(), map_rust_type(fty));
+                    }
+                }
+                out.push_str("}\n\n");
+                continue;
+            }
+        }
+        // `impl Name {`
+        if let Some(rest) = clean.strip_prefix("impl ") {
+            let oname = rest
+                .split(['{', ' ', '<'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !oname.is_empty() {
+                cur_owner = Some(oname.to_string());
+                impl_depth = (clean.matches('{').count() as i32) - (clean.matches('}').count() as i32);
+                continue;
+            }
+        }
+        if cur_owner.is_some() && clean == "}" && impl_depth <= 1 {
+            cur_owner = None;
+            impl_depth = 0;
+            continue;
+        }
+        // Function or method: `fn name(params) -> Ret {`
+        if let Some(rest) = clean.strip_prefix("fn ") {
+            if let Some(lp) = rest.find('(') {
+                let fname = rest[..lp].trim();
+                let is_main = fname == "main" && cur_owner.is_none();
+                if let Some(rp_rel) = find_matching_paren(rest, lp) {
+                    let params_raw = &rest[lp + 1..rp_rel];
+                    let after_params = rest[rp_rel + 1..].split('{').next().unwrap_or("").trim();
+                    let ret_ty = if is_main {
+                        "Int".to_string()
+                    } else if let Some(rt) = after_params.strip_prefix("->") {
+                        map_rust_type(rt.trim())
+                    } else {
+                        "Void".to_string()
+                    };
+                    let (has_self, typed_params) = parse_rust_params(params_raw);
+                    let mut params: Vec<String> = Vec::new();
+                    let mut seen_vars = BTreeSet::new();
+                    if is_main {
+                        params.push("sys: SysCaps".to_string());
+                    } else {
+                        if has_self {
+                            params.push("self".to_string());
+                        }
+                        if let Some(caps) = global_fn_caps.get(fname) {
+                            for c in caps {
+                                params.push(format!("{}: {c}", cap_param_name(c)));
+                            }
+                        }
+                        for (pn, pt) in typed_params {
+                            seen_vars.insert(pn.clone());
+                            params.push(format!("{pn}: {pt}"));
+                        }
+                    }
+                    let mut ctx = FnCtx {
+                        is_main,
+                        seen_vars,
+                        uses_fs_helper: false,
+                        uses_regex_helper: false,
+                        uses_parse_int_helper: false,
+                        known_structs: known_structs.clone(),
+                    };
+                    // Collect body lines until matching `}`.
+                    let mut fdepth = (clean.matches('{').count() as i32) - (clean.matches('}').count() as i32);
+                    let mut body_lines: Vec<String> = Vec::new();
+                    while fdepth > 0 && i < lines.len() {
+                        let bl = lines[i].trim();
+                        i += 1;
+                        let delta = (bl.matches('{').count() as i32) - (bl.matches('}').count() as i32);
+                        if fdepth + delta <= 0 && bl == "}" {
+                            break;
+                        }
+                        fdepth += delta;
+                        body_lines.push(bl.to_string());
+                    }
+                    let pub_pfx = if is_main { "pub " } else { "" };
+                    let full_name = if let Some(ref o) = cur_owner {
+                        format!("{o}.{fname}")
+                    } else {
+                        fname.to_string()
+                    };
+                    let _ = writeln!(out, "{pub_pfx}fn {full_name}({}) -> {ret_ty} {{", params.join(", "));
+                    let last_idx = body_lines
+                        .iter()
+                        .rposition(|l| !l.is_empty() && !l.starts_with("//"));
+                    let mut indent = 1usize;
+                    for (bi, bl) in body_lines.iter().enumerate() {
+                        if bl.is_empty() || bl.starts_with("//") {
+                            continue;
+                        }
+                        if bl == "}" {
+                            indent = indent.saturating_sub(1).max(1);
+                            push_indent(&mut out, indent);
+                            out.push_str("}\n");
+                            continue;
+                        }
+                        let is_tail = !is_main
+                            && ret_ty != "Void"
+                            && last_idx == Some(bi)
+                            && !bl.ends_with(';')
+                            && !bl.starts_with("return ")
+                            && !bl.starts_with("let ")
+                            && !bl.starts_with("for ")
+                            && !bl.starts_with("if ")
+                            && !bl.starts_with("while ")
+                            && !bl.ends_with('{');
+                        let stmt = if is_tail {
+                            format!("return {}", translate_rust_expr(bl, &mut ctx, global_fn_caps))
+                        } else {
+                            translate_rust_stmt(bl, &mut ctx, global_fn_caps)
+                        };
+                        push_indent(&mut out, indent);
+                        out.push_str(&stmt);
+                        out.push('\n');
+                        if bl.ends_with('{') {
+                            indent += 1;
+                        }
+                    }
+                    if is_main {
+                        out.push_str("    return 0\n");
+                    }
+                    out.push_str("}\n\n");
+                    continue;
+                }
+            }
+        }
+        if cur_owner.is_some() {
+            impl_depth += (clean.matches('{').count() as i32) - (clean.matches('}').count() as i32);
+            if impl_depth <= 0 {
+                cur_owner = None;
+                impl_depth = 0;
+            }
+        }
+    }
+
+    out
+}
+
+fn translate_rust_stmt(
+    t: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let line = t.trim().trim_end_matches(';');
+    if let Some(rest) = line.strip_prefix("return ") {
+        return format!("return {}", translate_rust_expr(rest, ctx, global_fn_caps));
+    }
+    if line.starts_with("println!(") || line.starts_with("print!(") || line.starts_with("eprintln!(") {
+        return translate_rust_macro_print(line, ctx, global_fn_caps);
+    }
+    if let Some(rest) = line.strip_prefix("let mut ") {
+        if let Some((lhs, rhs)) = rest.split_once('=') {
+            let lhs = lhs.trim();
+            let (name, ty_ann) = if let Some((n, ty)) = lhs.split_once(':') {
+                (n.trim(), Some(map_rust_type(ty)))
+            } else {
+                (lhs, None)
+            };
+            ctx.seen_vars.insert(name.to_string());
+            let rhs_t = translate_rust_expr(rhs.trim(), ctx, global_fn_caps);
+            return if let Some(ty) = ty_ann {
+                format!("var {name}: {ty} = {rhs_t}")
+            } else {
+                format!("var {name} = {rhs_t}")
+            };
+        }
+    }
+    if let Some(rest) = line.strip_prefix("let ") {
+        if let Some((lhs, rhs)) = rest.split_once('=') {
+            let lhs = lhs.trim();
+            let (name, ty_ann) = if let Some((n, ty)) = lhs.split_once(':') {
+                (n.trim(), Some(map_rust_type(ty)))
+            } else {
+                (lhs, None)
+            };
+            ctx.seen_vars.insert(name.to_string());
+            let rhs_t = translate_rust_expr(rhs.trim(), ctx, global_fn_caps);
+            return if let Some(ty) = ty_ann {
+                format!("let {name}: {ty} = {rhs_t}")
+            } else {
+                format!("let {name} = {rhs_t}")
+            };
+        }
+    }
+    if let Some(rest) = line.strip_prefix("for ") {
+        if let Some((var, after)) = rest.split_once(" in ") {
+            let iter = after.trim_end_matches('{').trim().trim_start_matches('&');
+            let iter_t = translate_rust_expr(iter, ctx, global_fn_caps);
+            return format!("for {} in {iter_t} {{", var.trim());
+        }
+    }
+    if let Some(rest) = line.strip_prefix("if ") {
+        let cond = rest.trim_end_matches('{').trim();
+        return format!("if {} {{", translate_rust_expr(cond, ctx, global_fn_caps));
+    }
+    if let Some(rest) = line.strip_prefix("while ") {
+        let cond = rest.trim_end_matches('{').trim();
+        return format!("while {} {{", translate_rust_expr(cond, ctx, global_fn_caps));
+    }
+    for op in ["+=", "-=", "*=", "/="] {
+        if let Some((lhs, rhs)) = line.split_once(op) {
+            return format!(
+                "{} {op} {}",
+                lhs.trim(),
+                translate_rust_expr(rhs.trim(), ctx, global_fn_caps)
+            );
+        }
+    }
+    translate_rust_expr(line, ctx, global_fn_caps)
+}
+
+fn translate_rust_macro_print(
+    line: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let (pfx, cap, method) = if let Some(r) = line.strip_prefix("println!(") {
+        (r, if ctx.is_main { "sys.out" } else { "out" }, "println")
+    } else if let Some(r) = line.strip_prefix("print!(") {
+        (r, if ctx.is_main { "sys.out" } else { "out" }, "print")
+    } else if let Some(r) = line.strip_prefix("eprintln!(") {
+        (r, if ctx.is_main { "sys.err" } else { "err" }, "println")
+    } else {
+        return line.to_string();
+    };
+    let inner = pfx.trim().strip_suffix(')').unwrap_or(pfx).trim();
+    let args = split_top_level_args(inner);
+    if args.is_empty() {
+        return format!("{cap}.{method}(\"\")");
+    }
+    if args.len() == 1 {
+        let a = translate_rust_expr(&args[0], ctx, global_fn_caps);
+        return format!("{cap}.{method}({a})");
+    }
+    let fmt_str = args[0].trim();
+    if fmt_str == "\"{}\"" && args.len() == 2 {
+        let a = translate_rust_expr(&args[1], ctx, global_fn_caps);
+        return format!("{cap}.{method}({a})");
+    }
+    // Expand `{}` placeholders into AXON f-string!
+    if fmt_str.starts_with('"') && fmt_str.ends_with('"') {
+        let mut body = fmt_str[1..fmt_str.len() - 1].to_string();
+        for arg in &args[1..] {
+            if let Some(pos) = body.find("{}") {
+                let t_arg = translate_rust_expr(arg, ctx, global_fn_caps);
+                body.replace_range(pos..pos + 2, &format!("{{{t_arg}}}"));
+            }
+        }
+        return format!("{cap}.{method}(f\"{body}\")");
+    }
+    format!("{cap}.{method}({})", translate_rust_expr(&args[0], ctx, global_fn_caps))
+}
+
+fn translate_rust_expr(
+    expr: &str,
+    ctx: &mut FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut s = expr.trim().to_string();
+    s = replace_outside_strings(&s, ".to_uppercase()", ".to_upper()", false);
+    s = replace_outside_strings(&s, ".to_lowercase()", ".to_lower()", false);
+    s = replace_outside_strings(&s, ".to_string()", ".to_str()", false);
+    s = replace_outside_strings(&s, "vec![", "[", false);
+    // Replace `Type::method` -> `Type.method` for known structs, else strip `mod::` prefix.
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'&' && bytes.get(i + 1) != Some(&b'&') {
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            // Check preceding identifier
+            let mut start = out.len();
+            while start > 0 {
+                let pb = out.as_bytes()[start - 1];
+                if pb.is_ascii_alphanumeric() || pb == b'_' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let ident = &out[start..];
+            if ctx.known_structs.contains(ident) {
+                out.push('.');
+            } else {
+                out.truncate(start);
+            }
+            i += 2;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    inject_cap_args(&out, ctx, global_fn_caps)
+}
+
+fn inject_cap_args(
+    s: &str,
+    ctx: &FnCtx,
+    global_fn_caps: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut out = s.to_string();
+    for (fname, caps) in global_fn_caps {
+        let pat = format!("{fname}(");
+        let mut from = 0usize;
+        while let Some(rel) = find_outside_strings(&out[from..], &pat) {
+            let pos = from + rel;
+            let prev_ok = pos == 0
+                || !(out.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    || out.as_bytes()[pos - 1] == b'_'
+                    || out.as_bytes()[pos - 1] == b'.');
+            if !prev_ok {
+                from = pos + pat.len();
+                continue;
+            }
+            let cap_args: Vec<&str> = caps
+                .iter()
+                .map(|c| {
+                    if ctx.is_main {
+                        match c.as_str() {
+                            "OutCap" => "sys.out",
+                            "ErrCap" => "sys.err",
+                            "FsCap" | "FsReadCap" => "sys.fs",
+                            "EnvCap" => "sys.env",
+                            "ClockCap" => "sys.clock",
+                            "InCap" => "sys.stdin",
+                            "FfiCap" => "sys.ffi",
+                            _ => "sys",
+                        }
+                    } else {
+                        cap_param_name(c)
+                    }
+                })
+                .collect();
+            let ins_at = pos + pat.len();
+            let has_args = out[ins_at..].trim_start().chars().next() != Some(')');
+            let prefix = if has_args {
+                format!("{}, ", cap_args.join(", "))
+            } else {
+                cap_args.join(", ")
+            };
+            out.insert_str(ins_at, &prefix);
+            from = ins_at + prefix.len();
+        }
+    }
+    out
+}
+
 fn translate_expr(
     expr: &str,
     ctx: &mut FnCtx,
@@ -1735,17 +2564,21 @@ fn apply_deterministic_fixes(
         let Some(ref repl) = fx.replace_with else {
             continue;
         };
-        if fx.code == "E_TYPE_MISMATCH"
-            && fx.line > 0
-            && fx.line <= line_map.len()
-            && fx.len > 0
-            && repl.contains('(')
-        {
-            if let Some(Some((target_file, local_line))) = line_map.get(fx.line - 1) {
-                grouped
-                    .entry((target_file.clone(), *local_line))
-                    .or_default()
-                    .push(fx);
+        if fx.code == "E_TYPE_MISMATCH" && fx.line > 0 && fx.len > 0 && repl.contains('(') {
+            if let Some(ref fx_file) = fx.file {
+                let fp = PathBuf::from(fx_file);
+                if fp.is_file() {
+                    grouped.entry((fp, fx.line)).or_default().push(fx);
+                    continue;
+                }
+            }
+            if fx.line <= line_map.len() {
+                if let Some(Some((target_file, local_line))) = line_map.get(fx.line - 1) {
+                    grouped
+                        .entry((target_file.clone(), *local_line))
+                        .or_default()
+                        .push(fx);
+                }
             }
         }
     }

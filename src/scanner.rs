@@ -44,7 +44,10 @@ impl SourceLang {
     }
 
     pub fn is_convertible(self) -> bool {
-        matches!(self, Self::Python | Self::JsTs | Self::C | Self::Java)
+        matches!(
+            self,
+            Self::Python | Self::JsTs | Self::C | Self::Java | Self::Go | Self::Rust
+        )
     }
 }
 
@@ -184,6 +187,34 @@ pub fn scan_repo(root: &Path, display_source: &str) -> Result<RepoAudit, String>
         files.push(audit);
     }
 
+    // For Go multi-file packages (`package main` split across sibling `.go` files),
+    // link helper modules as dependencies of the entrypoint so they emit in an earlier wave.
+    let mut go_dir_helpers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &files {
+        if f.lang == SourceLang::Go && !f.is_entrypoint && !f.is_test {
+            let dir = Path::new(&f.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            go_dir_helpers.entry(dir).or_default().push(f.module_name.clone());
+        }
+    }
+    for f in &mut files {
+        if f.lang == SourceLang::Go && f.is_entrypoint {
+            let dir = Path::new(&f.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(helpers) = go_dir_helpers.get(&dir) {
+                for h in helpers {
+                    if h != &f.module_name {
+                        f.internal_imports.insert(h.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let primary_lang = lang_counts
         .into_iter()
         .max_by_key(|&(_, count)| count)
@@ -275,6 +306,8 @@ fn analyze_file(
             || t.contains("int main(")
             || t.contains("void main(")
             || t.contains("public static void main(")
+            || t.contains("func main(")
+            || t.contains("fn main(")
             || t.contains("__name__ == \"__main__\"")
             || t.contains("__name__ == '__main__'")
         {
@@ -377,7 +410,126 @@ fn analyze_file(
                     }
                 }
             }
-            _ => {}
+            SourceLang::Go => {
+                if cur_fn.is_none() {
+                    if let Some(rest) = t.strip_prefix("type ") {
+                        if let Some((sname, after)) = rest.split_once(" struct") {
+                            let s = sname.trim().to_string();
+                            if !s.is_empty() && after.trim_start().starts_with('{') {
+                                types_defined.push(s);
+                            }
+                        }
+                    }
+                    if let Some((owner, fname)) = extract_go_func(t) {
+                        brace_depth = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                        let mut f = FnSummary {
+                            name: fname,
+                            owner,
+                            direct_caps: BTreeSet::new(),
+                            calls: BTreeSet::new(),
+                            needs_ffi_bridge: false,
+                        };
+                        if brace_depth <= 0 && t.contains('}') {
+                            f.direct_caps.extend(line_caps);
+                            if !line_bridges.is_empty() {
+                                f.needs_ffi_bridge = true;
+                                f.direct_caps.insert("FfiCap".to_string());
+                            }
+                            collect_calls(t, &mut f.calls);
+                            functions.push(f);
+                        } else {
+                            cur_fn = Some(f);
+                        }
+                        continue;
+                    }
+                } else if let Some(ref mut f) = cur_fn {
+                    f.direct_caps.extend(line_caps);
+                    if !line_bridges.is_empty() {
+                        f.needs_ffi_bridge = true;
+                        f.direct_caps.insert("FfiCap".to_string());
+                    }
+                    collect_calls(t, &mut f.calls);
+                    brace_depth += (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                    if brace_depth <= 0 {
+                        functions.push(cur_fn.take().unwrap());
+                        brace_depth = 0;
+                    }
+                }
+            }
+            SourceLang::Rust => {
+                if cur_fn.is_none() {
+                    let clean = t.strip_prefix("pub ").unwrap_or(t).trim();
+                    if let Some(rest) = clean.strip_prefix("struct ") {
+                        let sname = rest
+                            .split(['{', ' ', '<', '('])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !sname.is_empty() {
+                            types_defined.push(sname);
+                        }
+                    } else if let Some(rest) = clean.strip_prefix("impl ") {
+                        let oname = rest
+                            .split(['{', ' ', '<'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !oname.is_empty() {
+                            cur_owner = Some(oname);
+                            brace_depth = (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                            continue;
+                        }
+                    }
+                    if let Some(fname) = extract_rust_fn(clean) {
+                        let start_depth = if cur_owner.is_some() { brace_depth } else { 0 };
+                        brace_depth += (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                        let mut f = FnSummary {
+                            name: fname,
+                            owner: cur_owner.clone(),
+                            direct_caps: BTreeSet::new(),
+                            calls: BTreeSet::new(),
+                            needs_ffi_bridge: false,
+                        };
+                        if brace_depth <= start_depth && t.contains('}') {
+                            f.direct_caps.extend(line_caps);
+                            if !line_bridges.is_empty() {
+                                f.needs_ffi_bridge = true;
+                                f.direct_caps.insert("FfiCap".to_string());
+                            }
+                            collect_calls(t, &mut f.calls);
+                            functions.push(f);
+                        } else {
+                            cur_fn = Some(f);
+                        }
+                        continue;
+                    }
+                    if cur_owner.is_some() {
+                        brace_depth += (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                        if brace_depth <= 0 {
+                            cur_owner = None;
+                            brace_depth = 0;
+                        }
+                    }
+                } else if let Some(ref mut f) = cur_fn {
+                    f.direct_caps.extend(line_caps);
+                    if !line_bridges.is_empty() {
+                        f.needs_ffi_bridge = true;
+                        f.direct_caps.insert("FfiCap".to_string());
+                    }
+                    collect_calls(t, &mut f.calls);
+                    let end_at = if cur_owner.is_some() { 1 } else { 0 };
+                    brace_depth += (t.matches('{').count() as i32) - (t.matches('}').count() as i32);
+                    if brace_depth <= end_at {
+                        functions.push(cur_fn.take().unwrap());
+                        if brace_depth <= 0 {
+                            cur_owner = None;
+                            brace_depth = 0;
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(f) = cur_fn.take() {
@@ -489,6 +641,42 @@ fn detect_imports(
                 }
             }
         }
+        SourceLang::Go => {
+            if let Some(rest) = line.strip_prefix("import ") {
+                let r = rest.trim().trim_matches('"');
+                if !r.is_empty() && r != "(" {
+                    let seg = r.split('/').last().unwrap_or(r);
+                    if known_modules.contains(seg) && seg != self_mod {
+                        internal.insert(seg.to_string());
+                    } else {
+                        external.insert(r.to_string());
+                    }
+                }
+            }
+        }
+        SourceLang::Rust => {
+            let clean = line.strip_prefix("pub ").unwrap_or(line).trim();
+            if let Some(rest) = clean.strip_prefix("mod ") {
+                let m = rest.trim_end_matches(';').trim();
+                if !m.is_empty() && m != self_mod && known_modules.contains(m) {
+                    internal.insert(m.to_string());
+                }
+            } else if let Some(rest) = clean.strip_prefix("use ") {
+                let m = rest
+                    .trim_end_matches(';')
+                    .split("::")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !m.is_empty() && m != "std" && m != self_mod {
+                    if known_modules.contains(m) {
+                        internal.insert(m.to_string());
+                    } else if m != "crate" && m != "super" && m != "self" {
+                        external.insert(m.to_string());
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -503,10 +691,18 @@ fn detect_effects_and_bridges(
         || line.contains("printf(")
         || line.contains("System.out.println(")
         || line.contains("puts(")
+        || line.contains("fmt.Print")
+        || line.contains("println!(")
+        || line.contains("print!(")
     {
         caps.insert("OutCap".to_string());
     }
-    if line.contains("console.error(") || line.contains("fprintf(stderr") || line.contains("file=sys.stderr") {
+    if line.contains("console.error(")
+        || line.contains("fprintf(stderr")
+        || line.contains("file=sys.stderr")
+        || line.contains("eprintln!(")
+        || line.contains("os.Stderr")
+    {
         caps.insert("ErrCap".to_string());
     }
     if line.contains("open(")
@@ -514,26 +710,60 @@ fn detect_effects_and_bridges(
         || line.contains("readFile(")
         || line.contains("fopen(")
         || line.contains("Files.readString")
+        || line.contains("os.ReadFile")
+        || line.contains("fs::read_to_string")
     {
         caps.insert("FsReadCap".to_string());
     }
-    if line.contains("writeFileSync") || line.contains("writeFile(") || line.contains("remove(") || line.contains("unlink(") {
+    if line.contains("writeFileSync")
+        || line.contains("writeFile(")
+        || line.contains("remove(")
+        || line.contains("unlink(")
+        || line.contains("os.WriteFile")
+        || line.contains("fs::write")
+    {
         caps.insert("FsCap".to_string());
     }
-    if line.contains("os.environ") || line.contains("process.env") || line.contains("getenv(") || line.contains("System.getenv") {
+    if line.contains("os.environ")
+        || line.contains("process.env")
+        || line.contains("getenv(")
+        || line.contains("System.getenv")
+        || line.contains("os.Getenv")
+        || line.contains("env::var")
+    {
         caps.insert("EnvCap".to_string());
     }
-    if line.contains("time.time(") || line.contains("Date.now(") || line.contains("clock_gettime(") {
+    if line.contains("os.Stdin") || line.contains("io::stdin") || line.contains("bufio.NewScanner(os.Stdin)") {
+        caps.insert("InCap".to_string());
+    }
+    if line.contains("time.time(")
+        || line.contains("Date.now(")
+        || line.contains("clock_gettime(")
+        || line.contains("time.Now(")
+        || line.contains("SystemTime::now")
+    {
         caps.insert("ClockCap".to_string());
     }
-    if line.contains("sys.argv") || line.contains("process.argv") || line.contains("int argc") {
+    if line.contains("sys.argv")
+        || line.contains("process.argv")
+        || line.contains("int argc")
+        || line.contains("os.Args")
+        || line.contains("env::args")
+    {
         caps.insert("SysArgs".to_string());
     }
     if line.contains("fetch(") || line.contains("requests.") || line.contains("http.") || line.contains("socket(") || line.contains("curl") {
         caps.insert("NetCap".to_string());
         bridges.insert("http_net".to_string());
     }
-    if line.contains("re.search(") || line.contains("re.match(") || line.contains("new RegExp") || line.contains("regcomp(") || line.contains(".match(/") {
+    if line.contains("re.search(")
+        || line.contains("re.match(")
+        || line.contains("new RegExp")
+        || line.contains("regcomp(")
+        || line.contains(".match(/")
+        || line.contains("regexp.")
+        || line.contains("Regex::")
+    {
         caps.insert("FfiCap".to_string());
         bridges.insert("regex".to_string());
     }
@@ -551,6 +781,47 @@ fn detect_effects_and_bridges(
     }
     if line.contains("threading") || line.contains("asyncio") || line.contains("pthread") {
         bridges.insert("concurrency".to_string());
+    }
+}
+
+fn extract_go_func(line: &str) -> Option<(Option<String>, String)> {
+    let rest = line.strip_prefix("func ")?;
+    // Method: `func (r Type) Name(...)` or `func (r *Type) Name(...)`
+    if let Some(after_recv) = rest.strip_prefix('(') {
+        let close = after_recv.find(')')?;
+        let recv = after_recv[..close].trim();
+        let owner = recv
+            .split_whitespace()
+            .last()?
+            .trim_start_matches('*')
+            .to_string();
+        let after = after_recv[close + 1..].trim();
+        let p = after.find('(')?;
+        let fname = after[..p].trim().to_string();
+        if fname.is_empty() {
+            None
+        } else {
+            Some((Some(owner), fname))
+        }
+    } else {
+        let p = rest.find('(')?;
+        let fname = rest[..p].trim().to_string();
+        if fname.is_empty() {
+            None
+        } else {
+            Some((None, fname))
+        }
+    }
+}
+
+fn extract_rust_fn(clean_line: &str) -> Option<String> {
+    let rest = clean_line.strip_prefix("fn ")?;
+    let p = rest.find('(')?;
+    let name = rest[..p].split('<').next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
     }
 }
 

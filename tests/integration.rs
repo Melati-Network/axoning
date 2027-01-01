@@ -300,3 +300,120 @@ fn test_stage1_verify_spec_env_and_cached_regex() {
     let _ = std::fs::remove_dir_all(&ledger_out);
 }
 
+#[test]
+fn test_stage2_migrate_and_verify_go_stats_jit_and_release_max() {
+    let src = sample("go_stats");
+    let out = std::env::temp_dir().join(format!("axoning_s2_go_stats_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/go_stats").expect("scan go_stats");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert go_stats");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let spec = load_or_detect_spec(&src, None).expect("spec go_stats");
+    let vr_jit = verify_parity(&src, &out, &spec, false).expect("verify go_stats jit");
+    assert_eq!(vr_jit.failed, 0, "jit parity failed: {vr_jit:?}");
+    assert_eq!(vr_jit.parity_percent, 100.0);
+
+    let vr_rm = verify_parity(&src, &out, &spec, true).expect("verify go_stats release-max");
+    assert_eq!(vr_rm.failed, 0, "release-max parity failed: {vr_rm:?}");
+    assert_eq!(vr_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage2_migrate_and_verify_rs_cipher_jit_and_release_max() {
+    let src = sample("rs_cipher");
+    let out = std::env::temp_dir().join(format!("axoning_s2_rs_cipher_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+
+    let audit = scan_repo(&src, "samples/rs_cipher").expect("scan rs_cipher");
+    let plan = build_plan(&audit);
+    let cr = convert_repo(&audit, &plan, &out, true).expect("convert rs_cipher");
+    assert!(cr.check_ok, "axonc check failed:\n{}", cr.check_json);
+
+    let spec = load_or_detect_spec(&src, None).expect("spec rs_cipher");
+    let vr_jit = verify_parity(&src, &out, &spec, false).expect("verify rs_cipher jit");
+    assert_eq!(vr_jit.failed, 0, "jit parity failed: {vr_jit:?}");
+    assert_eq!(vr_jit.parity_percent, 100.0);
+
+    let vr_rm = verify_parity(&src, &out, &spec, true).expect("verify rs_cipher release-max");
+    assert_eq!(vr_rm.failed, 0, "release-max parity failed: {vr_rm:?}");
+    assert_eq!(vr_rm.parity_percent, 100.0);
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn test_stage2_ffi_bridge_json_str_and_regex_find() {
+    let dir = std::env::temp_dir().join(format!("axoning_s2_ffi_str_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let so_path = axoning::ffi_bridge::generate_and_build_bridge(&dir).expect("build ffi bridge");
+    let main_ax = dir.join("main.ax");
+    std::fs::write(
+        &main_ax,
+        concat!(
+            "import \"shims/bridge.ax\"\n",
+            "\n",
+            "pub fn main(sys: SysCaps) -> Int {\n",
+            "    let name = ax_json_get_str(\"{\\\"name\\\":\\\"axon\\\\\\\"v2\\\"}\", \"name\")\n",
+            "    let id = ax_regex_find(\"[0-9]+\", \"id=4299!\")\n",
+            "    sys.out.println(\"name=\" + name)\n",
+            "    sys.out.println(\"id=\" + id)\n",
+            "    return 0\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let expected = "name=axon\"v2\nid=4299\n";
+
+    let jit_out = Command::new("axonc")
+        .arg("run")
+        .arg(&main_ax)
+        .arg("--link")
+        .arg(&so_path)
+        .output()
+        .expect("axonc run");
+    assert!(
+        jit_out.status.success(),
+        "axonc run failed: {}",
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&jit_out.stdout), expected);
+
+    let bin_path = dir.join("ffi_str_bin");
+    let build_out = Command::new("axonc")
+        .arg("build")
+        .arg(&main_ax)
+        .args(["--release-max", "--link"])
+        .arg(&so_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("axonc build --release-max");
+    assert!(
+        build_out.status.success(),
+        "axonc build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let bin_run = Command::new(&bin_path)
+        .env("LD_LIBRARY_PATH", dir.join("shims"))
+        .output()
+        .expect("run release-max bin");
+    assert!(
+        bin_run.status.success(),
+        "release-max bin failed: {}",
+        String::from_utf8_lossy(&bin_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&bin_run.stdout), expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

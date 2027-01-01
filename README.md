@@ -16,7 +16,7 @@ Rewriting an existing repository into a new language usually drops edge cases, t
 
 1. **Audit (`axoning audit`)** — Scans a local directory or Git URL, detects languages (`.py`, `.js`/`.ts`, `.c`/`.h`, `.java`/`.kt`, `.go`, `.rs`), internal vs. external dependencies, required AXON capabilities (`OutCap`, `ErrCap`, `FsReadCap`, `FsCap`, `EnvCap`, `ClockCap`, `NetCap`, `FfiCap`, `SysArgs`), and missing stdlib features needing C FFI bridges.
 2. **Plan (`axoning plan`)** — Builds a **bottom-up topological wave plan** (leaf modules → entrypoint) using Kahn's sort and runs fixed-point call-graph capability propagation across the entire codebase.
-3. **Convert + Auto C FFI Bridge (`axoning convert`)** — Transpiles multi-file Python, JS/TS, C, and Java projects into clean AXON v1.0 (`import "<mod>.ax"`), auto-generates and compiles `shims/axoning_bridge.c` (`libaxoning_bridge.so` for POSIX regex, FNV-1a hash, flat JSON int extraction), runs `axonc fmt -w`, and runs `axonc check --diag=ai-json` with deterministic auto-repair.
+3. **Convert + Auto C FFI Bridge (`axoning convert`)** — Transpiles multi-file Python, JS/TS, C, Java/Kotlin, Go, and Rust projects into clean AXON v1.0 (`import "<mod>.ax"`), auto-generates and compiles `shims/axoning_bridge.c` (`libaxoning_bridge.so` for POSIX regex match/find, FNV-1a hash, flat JSON int/str extraction), runs `axonc fmt -w`, and runs `axonc check --diag=ai-json` with direct file-aware deterministic auto-repair.
 4. **Verify Parity (`axoning verify`)** — Executes identical scenarios on BOTH the original application and the migrated AXON project (W^X JIT or `--release-max` native binary), comparing `exit_code`, `stdout`, `stderr`, and output files byte-for-byte.
 5. **AI Agent Brief (`axoning prompt`)** — Outputs a structured migration packet for **Antigravity (AGY)**, **Claude Code**, and **OpenAI Codex** to finish complex dynamic modules wave-by-wave.
 
@@ -42,6 +42,12 @@ axoning migrate samples/js_inventory -o /tmp/migrated_js
 
 # C multi-file app (gcc vs AXON JIT + --release-max parity)
 axoning migrate samples/c_metrics -o /tmp/migrated_c --release-max
+
+# Go multi-file app (go build vs AXON JIT + --release-max parity)
+axoning migrate samples/go_stats -o /tmp/migrated_go --release-max
+
+# Rust multi-file app (rustc vs AXON JIT + --release-max parity)
+axoning migrate samples/rs_cipher -o /tmp/migrated_rs --release-max
 ```
 
 ---
@@ -79,6 +85,8 @@ curl -fsSL https://raw.githubusercontent.com/Melati-Network/axoning/main/scripts
 | [`samples/py_ledger/`](./samples/py_ledger/) | Python 3 | Multi-file imports, class → `struct` + methods, `FsReadCap`, POSIX regex via auto C FFI bridge |
 | [`samples/js_inventory/`](./samples/js_inventory/) | Node.js | CommonJS multi-file imports, loops, string/void inference |
 | [`samples/c_metrics/`](./samples/c_metrics/) | C | Header + multi-file C, `printf`, JIT & `--release-max` parity vs `gcc` |
+| [`samples/go_stats/`](./samples/go_stats/) | Go | Multi-file package, struct + method, slice loops, JIT & `--release-max` parity vs `go build` |
+| [`samples/rs_cipher/`](./samples/rs_cipher/) | Rust | Multi-file module (`mod`/`use`), struct + `impl`, JIT & `--release-max` parity vs `rustc -O` |
 
 ---
 

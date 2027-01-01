@@ -13,6 +13,7 @@ pub struct CmdOutput {
 #[derive(Clone, Debug)]
 pub struct AiJsonFix {
     pub code: String,
+    pub file: Option<String>,
     pub line: usize,
     pub col: usize,
     pub len: usize,
@@ -457,6 +458,7 @@ pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
     let mut fixes = Vec::new();
     for obj in split_json_array_objects(arr) {
         let code = json_get_str(&obj, "code").unwrap_or_default();
+        let file = json_get_str(&obj, "file");
         let message = json_get_str(&obj, "message").unwrap_or_default();
         let line = json_get_usize(&obj, "line").unwrap_or(0);
         let col = json_get_usize(&obj, "col").unwrap_or(0);
@@ -466,6 +468,7 @@ pub fn parse_ai_json_fixes(json: &str) -> Vec<AiJsonFix> {
             .and_then(|fobj| json_get_str(&fobj, "replace_with"));
         fixes.push(AiJsonFix {
             code,
+            file,
             line,
             col,
             len,
